@@ -106,6 +106,11 @@ describe("searchSettings", () => {
     });
   });
 
+  it("includes Voice in settings nav and search", () => {
+    expect(settingsNavGroups(false).flatMap((group) => group.paths)).toContain("/settings/voice");
+    expect(searchSettings("voice").some((item) => item.to === "/settings/voice")).toBe(true);
+  });
+
   it("matches normalized title substrings", () => {
     expect(searchSettings("  WORD   WRAP  ", ITEMS).map((item) => item.id)).toEqual(["word-wrap"]);
     expect(searchSettings("glass").map((item) => item.id)).toEqual(["setting-glass-opacity"]);

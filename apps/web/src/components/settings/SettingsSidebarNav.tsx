@@ -134,10 +134,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
     query,
     searchableItems.filter(
       ({ to }) =>
-        to !== "/settings/devices" &&
-        to !== "/settings/snap-shot" &&
-        to !== "/settings/labs" &&
-        to !== "/settings/voice",
+        to !== "/settings/devices" && to !== "/settings/snap-shot" && to !== "/settings/labs",
     ),
     m,
   );

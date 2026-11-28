@@ -10,6 +10,7 @@ import { settingsNavGroups, SETTINGS_SECTION_LABELS } from "./settingsSearch";
 vi.mock("./useAvailableSettingsSearchItems", () => ({
   useAvailableSettingsSearchItems: () => [
     { id: "theme", title: "Theme", to: "/settings/appearance" },
+    { id: "voice-transcription-destination", title: "Transcribe with", to: "/settings/voice" },
   ],
   useHasSecretProvidersEnvironment: () => false,
 }));
@@ -148,4 +149,11 @@ it.each([1280, 390])("names each group by a heading outside it at %ipx wide", as
     expect(heading?.tagName, `the group starting at ${first} has no heading`).toBe("H3");
   }
   expect(page.getByRole("tree").query()).toBeNull();
+});
+
+it("shows Voice in settings search results", async () => {
+  await using _screen = await renderNav();
+  const search = page.getByRole("combobox", { name: "Search settings" });
+  await search.fill("voice");
+  await expect.element(page.getByRole("option", { name: /Transcribe with/ })).toBeVisible();
 });

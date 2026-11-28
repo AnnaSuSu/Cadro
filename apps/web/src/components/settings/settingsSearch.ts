@@ -140,6 +140,7 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
       "/settings/appearance",
       "/settings/projects",
       "/settings/keybindings",
+      "/settings/voice",
     ],
   },
   {
