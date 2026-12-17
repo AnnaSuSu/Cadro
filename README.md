@@ -31,6 +31,7 @@
   <a href="#self-hosting">Self-Host</a> ·
   <a href="#audit-the-source">Audit Source</a> ·
   <a href="#roadmap">Roadmap</a> ·
+  <a href="https://linux.do">LINUX DO</a> ·
   <a href="./README.zh-CN.md">简体中文</a>
 </p>
 
@@ -195,6 +196,10 @@ git grep -niE '@clerk/|electron-webauthn|clerk\.accounts\.dev|posthog-(js|node)|
 ## Roadmap
 
 - [ ] **Unified Cross-Harness MCP Layer** — Configure MCP servers once at global or project scope and inject them across Claude Code, Codex, ACP, and other supported harnesses automatically. _(Current releases use each agent's native MCP configuration.)_
+
+## Community
+
+Cadro recognizes and appreciates the [LINUX DO](https://linux.do) community for its open-source spirit, technical discussions, and developer feedback.
 
 ## License & Attribution
 

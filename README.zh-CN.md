@@ -31,6 +31,7 @@
   <a href="#自部署方案">自部署</a> ·
   <a href="#零遥测源码审计">源码审计</a> ·
   <a href="#路线图">路线图</a> ·
+  <a href="https://linux.do">LINUX DO</a> ·
   <a href="./README.md">English</a>
 </p>
 
@@ -195,6 +196,10 @@ git grep -niE '@clerk/|electron-webauthn|clerk\.accounts\.dev|posthog-(js|node)|
 ## 路线图
 
 - [ ] **跨客户端统一 MCP 层（Unified Cross-Harness MCP Layer）** — 在 Cadro 中按全局或项目维度配置一次 MCP Server，自动注入并同步到 Claude Code、Codex、ACP 等各类底层 Harness。_（当前版本沿用各智能体自身的 MCP 配置。）_
+
+## 社区交流与致谢
+
+本项目认可并感谢 [LINUX DO](https://linux.do) 社区的开源分享精神与技术交流氛围，欢迎在社区内交流使用体验与改进建议。
 
 ## 开源协议与致谢声明
 
