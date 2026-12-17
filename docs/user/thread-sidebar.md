@@ -59,6 +59,13 @@ moves and the agent keeps working in the same place. Other threads in that folde
 move with it. Rename the project in its settings, and use **Initialize Git** to
 get branch and diff controls.
 
+### Send and go to the next thread
+
+In an existing idle thread, press **Cmd+Enter** on macOS or **Ctrl+Enter** on
+Windows and Linux to send and open the next thread in the sidebar. After the last
+thread, Cadro opens a new draft. Add **Shift** when your send shortcut already
+requires Cmd/Ctrl+Enter.
+
 ### Start in the background
 
 In a desktop browser or the desktop app, press `Cmd+Enter` on macOS or `Ctrl+Enter`
@@ -70,6 +77,15 @@ To send the same prompt to several models on web or desktop, **Shift-click** mod
 in a new thread's model picker to add or remove them. A regular click returns to a
 single model. Choose a base branch and send. Each selection starts a separate thread
 and worktree while you stay in the new thread composer. This requires a Git project.
+
+## Move a thread on the same machine
+
+Choose **Move to project…** from an idle thread's menu. The thread keeps its conversation and link. The next message runs in the destination project folder. Files stay in the folder where you left them.
+
+If a turn fails because its workspace folder is missing, Cadro pauses sending and shows recovery options at the end of the conversation. If you restore the folder yourself, use **Check again** to re-enable sending.
+
+- **Change project folder** opens the folder picker on the thread's machine. Threads that use the project folder pick up the new path. For a thread in a missing worktree, **Choose folder** changes that thread's workspace.
+- **Continue without project** moves only this thread to an empty folder managed by Cadro. Use **Move to project…** when you want to attach it to a project again.
 
 ## Pin and reorder threads
 

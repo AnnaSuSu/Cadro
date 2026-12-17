@@ -4,6 +4,7 @@ import {
   ArrowLeftIcon,
   FlaskConicalIcon,
   BotIcon,
+  PlugIcon,
   createLucideIcon,
   CalendarClockIcon,
   FileDiffIcon,
@@ -84,6 +85,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
   "/settings/keybindings": KeyboardIcon,
   "/settings/snap-shot": SnapShotIcon,
   "/settings/providers": BotIcon,
+  "/settings/tools": PlugIcon,
   "/settings/threads": MessagesSquareIcon,
   "/settings/browser": GlobeIcon,
   "/settings/devices": SmartphoneIcon,
@@ -130,14 +132,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const [activeResultIndex, setActiveResultIndex] = useState(0);
   const searchableItems = useAvailableSettingsSearchItems();
   const navGroups = settingsNavGroups(useHasSecretProvidersEnvironment());
-  const results = searchSettings(
-    query,
-    searchableItems.filter(
-      ({ to }) =>
-        to !== "/settings/devices" && to !== "/settings/snap-shot" && to !== "/settings/labs",
-    ),
-    m,
-  );
+  const results = searchSettings(query, searchableItems, m);
   const isSearching = query.trim().length > 0;
   const hasResults = results.length > 0;
   const maxResultIndex = Math.max(results.length - 1, 0);

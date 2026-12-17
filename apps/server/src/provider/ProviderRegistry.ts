@@ -21,7 +21,6 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
-import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -82,6 +81,12 @@ export class ProviderRegistry extends Context.Service<
      */
     readonly rebuildMissingAndRefresh: Effect.Effect<ReadonlyArray<ServerProvider>>;
 
+    /**
+     * Rebuilds enabled unprobed or missing instances whose launch PATH predates the current host
+     * PATH without running any provider probe, preserving disk-cached snapshots for boot instances.
+     */
+    readonly rebuildForHostPath: Effect.Effect<void>;
+
     /** Rebuilds and refreshes only the instances that read a secret, with the value the caller just read. */
     readonly applySecretAndRefresh: (
       reference: SecretReference,
@@ -114,7 +119,7 @@ export class ProviderRegistry extends Context.Service<
     }) => Effect.Effect<void>;
 
     /**
-     * For an opened model picker: refetch a model manifest older than a few
+     * On explicit catalog refresh, refetch a model manifest older than a few
      * minutes. When it changed, recheck latest CLI versions and probe providers.
      */
     readonly refreshModelCatalog: Effect.Effect<void>;
@@ -476,7 +481,13 @@ export const layer = Layer.effect(
     }
     // Read after the snapshots: a snapshot read as awaiting is the pre-check placeholder.
     const awaitingBootInstances = new Set<ProviderInstance>();
+    const hostEnvironment = yield* HostProcess.Environment;
+    const readHostPath = () => hostEnvironment.PATH ?? hostEnvironment.Path ?? hostEnvironment.path;
+    const initialHostPath = readHostPath();
+    const instanceHostPath = new WeakMap<ProviderInstance, string | undefined>();
+    const preservedAwaitingInstanceIds = new Set<ProviderInstanceId>();
     for (const instance of bootInstances) {
+      instanceHostPath.set(instance, initialHostPath);
       if (yield* instance.snapshot.isAwaitingFirstCheck ?? Effect.succeed(false)) {
         awaitingBootInstances.add(instance);
       }
@@ -545,10 +556,6 @@ export const layer = Layer.effect(
     const workspaceRefreshesRef = yield* Ref.make<
       ReadonlyMap<ProviderInstance, ReadonlyMap<string, Deferred.Deferred<void>>>
     >(new Map());
-    const workspaceRescans = yield* Queue.unbounded<{
-      readonly instance: ProviderInstance;
-      readonly cwd: string;
-    }>();
     const maintenanceActionStatesRef = yield* Ref.make<
       ReadonlyMap<
         ProviderInstanceId,
@@ -660,17 +667,6 @@ export const layer = Layer.effect(
       return providers;
     });
 
-    const compatibilityRefreshRunning = yield* Ref.make(false);
-    // Reclassify the current model after fetch; republishing the old probe could overwrite newer health results.
-    const refreshCompatibility = Effect.gen(function* () {
-      if (!(yield* Ref.getAndSet(compatibilityRefreshRunning, true))) {
-        yield* manifestService.refresh.pipe(
-          Effect.andThen(upsertProviders([], { persist: false })),
-          Effect.ensuring(Ref.set(compatibilityRefreshRunning, false)),
-          Effect.forkIn(serviceScope),
-        );
-      }
-    });
     const syncProvider = Effect.fn("syncProvider")(function* (
       provider: ServerProvider,
       options?: {
@@ -692,9 +688,7 @@ export const layer = Layer.effect(
           return next;
         });
       }
-      const providers = yield* upsertProviders([provider], options);
-      yield* refreshCompatibility;
-      return providers;
+      return yield* upsertProviders([provider], options);
     });
 
     const setProviderMaintenanceActionState = Effect.fn("setProviderMaintenanceActionState")(
@@ -752,37 +746,58 @@ export const layer = Layer.effect(
     });
 
     type RefreshAllCompletion = Deferred.Deferred<ReadonlyArray<ServerProvider>>;
-    // A refresh is how a user asks T3 to see a CLI installed since launch; a burst shares one probe.
-    // Drivers copy the environment when built, so instances still missing their CLI are rebuilt
-    // on the new PATH. They cannot have live sessions, and installed ones keep theirs.
-    // Compared with the last PATH seen here, since other features re-read the login shell too.
-    const hostEnvironment = yield* HostProcess.Environment;
-    const readHostPath = () => hostEnvironment.PATH ?? hostEnvironment.Path ?? hostEnvironment.path;
-    const lastHostPathRef = yield* Ref.make(readHostPath());
+    // Drivers copy the environment when built, so unprobed or missing instances built before a
+    // later PATH update must be rebuilt on the current PATH while keeping installed sessions alive.
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const refreshHostPath = yield* refreshWindowsPath().pipe(
+    const refreshHostPathEnv = yield* refreshWindowsPath().pipe(
       Effect.andThen(refreshPathFromLoginShell()),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      Effect.andThen(
-        Effect.suspend(() => {
-          const path = readHostPath();
-          return Ref.getAndSet(lastHostPathRef, path).pipe(Effect.map((last) => last !== path));
-        }),
-      ),
-      Effect.flatMap((changed) =>
-        changed
-          ? Ref.get(providersRef).pipe(
-              Effect.flatMap((providers) =>
-                instanceRegistryMutator.rebuild(
-                  providers
-                    .filter((provider) => provider.enabled && !provider.installed)
-                    .map((provider) => provider.instanceId),
-                ),
-              ),
-            )
-          : Effect.void,
-      ),
       Effect.cachedWithTTL(Duration.seconds(10)),
+    );
+    const rebuildStaleHostPathInstances = Effect.fn("ProviderRegistry.rebuildForHostPath")(
+      function* (targetInstanceId?: ProviderInstanceId) {
+        const currentPath = readHostPath();
+        const instances =
+          targetInstanceId === undefined
+            ? yield* instanceRegistry.listInstances
+            : yield* instanceRegistry
+                .getInstance(targetInstanceId)
+                .pipe(Effect.map((instance) => (instance ? [instance] : [])));
+        const stale: Array<{
+          readonly instanceId: ProviderInstanceId;
+          readonly preserveCache: boolean;
+        }> = [];
+        for (const instance of instances) {
+          if (
+            !instance.enabled ||
+            instance.driverKind === "acpRegistry" ||
+            !(yield* isCurrentInstance(instance))
+          ) {
+            continue;
+          }
+          if (instanceHostPath.get(instance) === currentPath) continue;
+          const awaiting = yield* instance.snapshot.isAwaitingFirstCheck ?? Effect.succeed(false);
+          const snapshot = yield* instance.snapshot.getSnapshot;
+          if (!awaiting && snapshot.installed) continue;
+          stale.push({
+            instanceId: instance.instanceId,
+            preserveCache: awaiting && awaitingBootInstances.has(instance),
+          });
+        }
+        if (stale.length === 0) return;
+        const preservedIds = stale
+          .filter((entry) => entry.preserveCache)
+          .map((entry) => entry.instanceId);
+        for (const id of preservedIds) preservedAwaitingInstanceIds.add(id);
+        yield* instanceRegistryMutator.rebuild(stale.map((entry) => entry.instanceId)).pipe(
+          Effect.andThen(syncLiveSourcesAndContinue),
+          Effect.ensuring(
+            Effect.sync(() => {
+              for (const id of preservedIds) preservedAwaitingInstanceIds.delete(id);
+            }),
+          ),
+        );
+      },
     );
     const refreshAllInFlightRef = yield* Ref.make<Option.Option<RefreshAllCompletion>>(
       Option.none(),
@@ -792,7 +807,6 @@ export const layer = Layer.effect(
     const probedManifestUpdatedAt = yield* Ref.make(initialManifest.updatedAt);
 
     const refreshAll = Effect.fn("refreshAll")(function* () {
-      yield* refreshHostPath;
       const claimed = yield* Ref.modify(
         refreshAllInFlightRef,
         (
@@ -810,8 +824,10 @@ export const layer = Layer.effect(
       );
       if (claimed.owner) {
         // Detach shared passes so the first caller's interruption cannot cancel other callers' work.
-        // Syncing first keeps a refresh right after a rebuild from probing the replaced instance.
-        yield* manifestService.current.pipe(
+        // Refresh PATH and rebuild stale instances before syncing so probes never run on a bare launch PATH.
+        yield* refreshHostPathEnv.pipe(
+          Effect.andThen(rebuildStaleHostPathInstances()),
+          Effect.andThen(manifestService.current),
           Effect.flatMap(({ updatedAt }) =>
             syncLiveSourcesAndContinue.pipe(
               Effect.andThen(Ref.get(liveSubsRef)),
@@ -846,7 +862,8 @@ export const layer = Layer.effect(
     const refreshInstance = Effect.fn("refreshInstance")(function* (
       instanceId: ProviderInstanceId,
     ) {
-      yield* refreshHostPath;
+      yield* refreshHostPathEnv;
+      yield* rebuildStaleHostPathInstances(instanceId);
       yield* syncLiveSourcesAndContinue;
       const instance = (yield* Ref.get(liveSubsRef)).get(instanceId);
       if (!instance) {
@@ -1053,16 +1070,43 @@ export const layer = Layer.effect(
         }
 
         // Subscribe before reading so a probe completing mid-sync is observed by at least one path.
-        for (const [, instance] of newlyAdded) {
-          const source = buildSnapshotSource(instance);
-          yield* Stream.runForEach(source.streamChanges, (provider) =>
-            correlateSnapshotWithSource(source, provider).pipe(Effect.flatMap(syncProvider)),
-          ).pipe(Effect.forkScoped);
-          if (instance.workspaceRescans) {
-            yield* Stream.runForEach(instance.workspaceRescans, (cwd) =>
-              Queue.offer(workspaceRescans, { instance, cwd }),
-            ).pipe(Effect.forkScoped);
+        const currentHostPath = readHostPath();
+        for (const [instanceId, instance] of newlyAdded) {
+          if (!instanceHostPath.has(instance)) {
+            instanceHostPath.set(instance, currentHostPath);
           }
+          if (preservedAwaitingInstanceIds.delete(instanceId)) {
+            awaitingBootInstances.add(instance);
+          }
+          const source = buildSnapshotSource(instance);
+          yield* Stream.runForEach(source.streamChanges, (snapshot) =>
+            Effect.gen(function* () {
+              const provider = yield* correlateSnapshotWithSource(source, snapshot);
+              // A live usage report can arrive before any manual check. Only its limits
+              // and plan label are authoritative while the driver still holds a placeholder.
+              if (
+                provider.usageLimits &&
+                provider.auth.status === "unknown" &&
+                awaitingBootInstances.has(instance) &&
+                (yield* instance.snapshot.isAwaitingFirstCheck ?? Effect.succeed(false))
+              ) {
+                const cached = (yield* Ref.get(providersRef)).find(
+                  (entry) => entry.instanceId === provider.instanceId,
+                );
+                if (cached) {
+                  return yield* syncProvider({
+                    ...cached,
+                    usageLimits: provider.usageLimits,
+                    auth:
+                      provider.auth.label === undefined
+                        ? cached.auth
+                        : { ...cached.auth, label: provider.auth.label },
+                  });
+                }
+              }
+              return yield* syncProvider(provider);
+            }),
+          ).pipe(Effect.forkScoped);
         }
         yield* Effect.yieldNow;
 
@@ -1077,7 +1121,7 @@ export const layer = Layer.effect(
                 awaitingBootInstances.has(instance) &&
                 (yield* instance.snapshot.isAwaitingFirstCheck ?? Effect.succeed(false))
               ) {
-                return yield* refreshCompatibility;
+                return;
               }
               yield* correlateSnapshotWithSource(source, provider).pipe(
                 Effect.flatMap(syncProvider),
@@ -1200,25 +1244,9 @@ export const layer = Layer.effect(
       readonly cwd: string;
       readonly scanCwd?: string;
       readonly fresh?: boolean;
-      // Set by an instance's own report that its workspace skills changed.
-      readonly rescan?: ProviderInstance;
     }) {
       const workspaceSnapshotOf = (candidate: ServerProvider | undefined) =>
         candidate?.workspaceSnapshots?.find((s) => s.cwd === input.cwd);
-      // What clients saw before the awaited scan, which may already have published the change.
-      const heldBeforeWait = input.rescan
-        ? workspaceSnapshotOf(
-            (yield* Ref.get(providersRef)).find(
-              (candidate) => candidate.instanceId === input.instanceId,
-            ),
-          )
-        : undefined;
-      // A rescan waits for a running scan, which may have read files before the hook linked them.
-      // Claims are read before snapshots: a scan publishes before it releases its claim.
-      const runningScan = input.rescan
-        ? (yield* Ref.get(workspaceRefreshesRef)).get(input.rescan)?.get(input.cwd)
-        : undefined;
-      if (runningScan) yield* Deferred.await(runningScan);
       if (input.fresh) {
         yield* updateProviders((providers) =>
           providers.map((candidate) =>
@@ -1236,7 +1264,6 @@ export const layer = Layer.effect(
         !provider ||
         !provider.enabled ||
         (!input.fresh &&
-          !input.rescan &&
           scannedFrom &&
           !isProviderWorkspaceSnapshotPending(scannedFrom) &&
           isProviderWorkspaceSnapshotCurrent(scannedFrom, DateTime.toEpochMillis(now)))
@@ -1248,10 +1275,6 @@ export const layer = Layer.effect(
       const instance = yield* instanceRegistry.getInstance(input.instanceId);
       const snapshotForCwd = instance?.snapshotForCwd;
       if (!instance || !snapshotForCwd) return providers;
-      // A report never enrolls a cwd nobody requested, nor outlives the instance that made it.
-      if (input.rescan && (input.rescan !== instance || (!runningScan && !scannedFrom))) {
-        return providers;
-      }
       const token = yield* Deferred.make<void>();
       // A machine refresh can change this cwd's snapshot, so the scan publishes against the result.
       const refreshMachineSnapshot = input.fresh
@@ -1289,24 +1312,13 @@ export const layer = Layer.effect(
                   ) {
                     return candidate;
                   }
-                  const scanned = upsertProviderWorkspaceSnapshot(candidate, input.cwd, {
+                  return upsertProviderWorkspaceSnapshot(candidate, input.cwd, {
                     ...scopedSnapshot,
                     checkedAt: scannedAt,
                     // Without driver command discovery, retain previous commands after failed health checks and retry.
                     slashCommandsPending:
                       scopedSnapshot.slashCommandsPending ?? scopedSnapshot.status === "error",
                   });
-                  // Clients keep fetched snapshots, so a changed rescan must tell them to fetch again.
-                  const rescanned = workspaceSnapshotOf(scanned);
-                  const held = heldBeforeWait ?? scanBase;
-                  return input.rescan &&
-                    !(
-                      Equal.equals(rescanned?.skills, held?.skills) &&
-                      Equal.equals(rescanned?.models, held?.models) &&
-                      Equal.equals(rescanned?.slashCommands, held?.slashCommands)
-                    )
-                    ? { ...scanned, workspaceRescannedAt: scannedAt }
-                    : scanned;
                 });
               });
             }),
@@ -1350,11 +1362,6 @@ export const layer = Layer.effect(
       }
       return yield* Fiber.join(claim.scan);
     });
-    yield* Stream.runForEach(Stream.fromQueue(workspaceRescans), ({ instance, cwd }) =>
-      refreshWorkspaceSnapshot({ instanceId: instance.instanceId, cwd, rescan: instance }).pipe(
-        Effect.ignoreCause({ log: true }),
-      ),
-    ).pipe(Effect.forkScoped);
 
     const invalidateModelCaches = Effect.fn("ProviderRegistry.invalidateModelCaches")(function* (
       input: Parameters<ProviderRegistry["Service"]["invalidateModelCaches"]>[0],
@@ -1406,6 +1413,13 @@ export const layer = Layer.effect(
       rebuildMissingAndRefresh: rebuildMissingAndRefresh().pipe(
         Effect.catchCause(recoverRefreshFailure),
       ),
+      rebuildForHostPath: Effect.suspend(() =>
+        Ref.get(refreshAllInFlightRef).pipe(
+          Effect.flatMap((inFlight) =>
+            Option.isSome(inFlight) ? Effect.void : rebuildStaleHostPathInstances(),
+          ),
+        ),
+      ).pipe(Effect.ignoreCause({ log: true })),
       applySecretAndRefresh: (reference: SecretReference, value: string) =>
         applySecretAndRefresh(reference, value).pipe(Effect.catchCause(recoverRefreshFailure)),
       refreshWorkspaceSnapshot: (input) =>

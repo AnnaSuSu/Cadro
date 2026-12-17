@@ -1,23 +1,16 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import {
-  DEFAULT_SERVER_SETTINGS,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-} from "@cadro/contracts";
+import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@cadro/contracts";
 import * as HostProcess from "@cadro/shared/HostProcess";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
   invalidateLatestProviderVersion,
 } from "@cadro/provider-core/server/maintenanceResolver";
 import * as ProviderLatestVersions from "@cadro/provider-core/server/ProviderLatestVersions";
-import * as ProviderHost from "@cadro/provider-core/server/ProviderHost";
 import { makeManagedServerProvider } from "@cadro/provider-core/server/managedProvider";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
-import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
@@ -360,7 +353,7 @@ it.layer(NodeServices.layer)("ClaudeMaintenance", (it) => {
     }),
   );
 
-  it.effect("automatic refresh rereads the native channel while preserving both caches", () =>
+  it.effect("manual refresh rereads the native channel while preserving the version cache", () =>
     Effect.gen(function* () {
       const f = yield* fixture();
       const requests: string[] = [];
@@ -378,14 +371,13 @@ it.layer(NodeServices.layer)("ClaudeMaintenance", (it) => {
       );
       const versions = yield* ProviderLatestVersions.make();
       const publications = yield* Queue.unbounded<ServerProvider>();
-      yield* makeManagedServerProvider({
+      const provider = yield* makeManagedServerProvider({
         resolveMaintenance,
         getSettings: Effect.succeed({ enabled: true }),
         streamSettings: Stream.empty,
         haveSettingsChanged: () => false,
         initialSnapshot: () => Effect.succeed(snapshot),
         checkProvider: Effect.succeed(snapshot),
-        refreshInterval: "1 minute",
         enrichSnapshot: ({ snapshot, publishSnapshot }) =>
           resolveMaintenance().pipe(
             Effect.flatMap((maintenance) =>
@@ -400,40 +392,22 @@ it.layer(NodeServices.layer)("ClaudeMaintenance", (it) => {
               ),
             ),
           ),
-      }).pipe(
-        Effect.provide(
-          Layer.mock(ProviderHost.ProviderHost)({
-            awaitServerReady: Effect.void,
-            paths: {
-              cwd: f.directory,
-              baseDir: f.directory,
-              stateDir: f.directory,
-              providerStatusCacheDir: f.directory,
-              attachmentsDir: f.directory,
-            },
-            settings: {
-              get: Effect.succeed(DEFAULT_SERVER_SETTINGS),
-              withSnapshot: (use) => use(DEFAULT_SERVER_SETTINGS),
-              changes: Stream.empty,
-              subscribe: Effect.succeed(Stream.empty),
-            },
-            shouldRunBackgroundWork: () => Effect.succeed(true),
-            resolveAttachmentPath: () => null,
-          }),
-        ),
-      );
+      });
+      yield* provider.refresh;
       expect((yield* Queue.take(publications)).versionAdvisory).toMatchObject({
         latestVersion: "2.1.315",
         status: "behind_latest",
       });
       expect(requests).toHaveLength(1);
 
+      let requestCount = 1;
       for (const channel of ["stable", "stable", "latest"] as const) {
+        requestCount++;
         yield* f.fs.writeFileString(
           f.settingsPath,
           JSON.stringify({ autoUpdatesChannel: channel }),
         );
-        yield* TestClock.adjust("1 minute");
+        yield* provider.refresh;
         expect((yield* Queue.take(publications)).versionAdvisory).toMatchObject({
           latestVersion: channel === "stable" ? "2.1.308" : "2.1.315",
           status: channel === "stable" ? "current" : "behind_latest",
@@ -442,7 +416,7 @@ it.layer(NodeServices.layer)("ClaudeMaintenance", (it) => {
           "https://downloads.claude.ai/claude-code-releases/latest",
           "https://downloads.claude.ai/claude-code-releases/stable",
         ]);
-        expect(f.installationReads()).toBe(1);
+        expect(f.installationReads()).toBe(requestCount);
       }
     }),
   );

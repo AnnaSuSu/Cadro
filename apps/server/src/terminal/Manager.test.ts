@@ -60,7 +60,7 @@ import packageJson from "../../package.json" with { type: "json" };
 
 vi.mock("effect/SynchronizedRef", async (importOriginal) => {
   const original = await importOriginal<typeof SynchronizedRef>();
-  return { ...original, make: vi.fn(original.make) };
+  return { ...original, make: vi.fn(original.make), modify: vi.fn(original.modify) };
 });
 
 // The server omits DOM types, which include TypeScript's WebAssembly declarations.
@@ -3394,6 +3394,45 @@ it.layer(
     }),
   );
 
+  it.effect("bounds observe and resync snapshots while keeping full history available", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager();
+      const { threadId, terminalId } = yield* manager.open(openInput());
+      const input = { threadId, terminalId };
+      const output = `${"a".repeat(200)}\u001b]0;title\u0007名😀END`;
+      const published = yield* Deferred.make<void>();
+      const stop = yield* manager.subscribe((event) =>
+        event.type === "output" && event.data.endsWith("END")
+          ? Deferred.succeed(published, undefined).pipe(Effect.asVoid)
+          : Effect.void,
+      );
+      ptyAdapter.processes[0]!.emitData(output);
+      yield* Deferred.await(published);
+      stop();
+
+      const read = Effect.fnUntraced(function* (
+        readStream: typeof manager.observeStream,
+        maxReplayBytes?: number,
+      ) {
+        const events: TerminalAttachStreamEvent[] = [];
+        const unsubscribe = yield* readStream({ ...input, maxReplayBytes }, (event) =>
+          Effect.sync(() => void events.push(event)),
+        );
+        unsubscribe();
+        expect(events).toHaveLength(1);
+        const event = events[0];
+        if (event?.type !== "snapshot") throw new Error("Expected a snapshot");
+        return event.snapshot;
+      });
+
+      const full = yield* read(manager.observeStream);
+      expect(full.history).toBe(output);
+      expect(yield* read(manager.observeStream, 14)).toEqual({ ...full, history: "名😀END" });
+      expect(yield* read(manager.resyncStream, 8)).toEqual({ ...full, history: "😀END" });
+      expect(yield* read(manager.observeStream, 0)).toEqual({ ...full, history: "" });
+    }),
+  );
+
   it.effect("observes exited terminals without restarting and rejects missing sessions", () =>
     Effect.gen(function* () {
       const { manager, ptyAdapter } = yield* createManager();
@@ -3438,5 +3477,96 @@ it.layer(
       expect(process.killSignals).toEqual([]);
       expect(missingEvents).toEqual([]);
     }),
+  );
+
+  it.effect("drains pending saves of evicted terminals before thread-wide history erase", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager(5, { maxRetainedInactiveSessions: 0 });
+      yield* manager.open(openInput({ terminalId: "term-evicted" }));
+      const firstProcess = ptyAdapter.processes[0]!;
+      const outputSeen = yield* Deferred.make<void>();
+      const unsub = yield* manager.subscribe((event) =>
+        event.type === "output"
+          ? Deferred.succeed(outputSeen, undefined).pipe(Effect.asVoid)
+          : Effect.void,
+      );
+      firstProcess.emitData("stale-secret");
+      yield* Deferred.await(outputSeen);
+      unsub();
+
+      const exited = yield* Deferred.make<void>();
+      const unsubExit = yield* manager.subscribe((event) =>
+        event.type === "exited"
+          ? Deferred.succeed(exited, undefined).pipe(Effect.asVoid)
+          : Effect.void,
+      );
+      firstProcess.emitExit({ exitCode: 0, signal: 0 });
+      yield* Deferred.await(exited);
+      unsubExit();
+
+      // Opening another thread's terminal evicts the exited session while its debounced save is pending.
+      yield* manager.open(openInput({ threadId: "thread-other", terminalId: "term-other" }));
+
+      // Close thread-1 with deleteHistory; the evicted terminal's pending save must drain before erase.
+      yield* manager.close({ threadId: "thread-1", deleteHistory: true });
+
+      // Reopening term-evicted must not resurrect erased text.
+      const reopened = yield* manager.open(openInput({ terminalId: "term-evicted" }));
+      expect(reopened.history).toBe("");
+    }),
+  );
+
+  it.effect(
+    "keeps persisting terminal output when close is interrupted before removing the session",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager();
+        yield* manager.open(openInput());
+        const process = ptyAdapter.processes[0]!;
+        const oldSeen = yield* Deferred.make<void>();
+        const unsubOld = yield* manager.subscribe((event) =>
+          event.type === "output" && event.data.includes("OLD")
+            ? Deferred.succeed(oldSeen, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+        );
+        process.emitData("OLD");
+        yield* Deferred.await(oldSeen);
+        unsubOld();
+
+        {
+          const originalModify = vi.mocked(SynchronizedRef.modify).getMockImplementation()!;
+          // closeSession removes the session itself. Earlier updates run in stopProcess and its helpers.
+          using _interruptRemoval = vi
+            .spyOn(SynchronizedRef, "modify")
+            .mockImplementation((ref, f) =>
+              Effect.flatMap(Effect.option(Effect.currentSpan), (span) =>
+                Option.getOrUndefined(span)?.name === "terminal.closeSession"
+                  ? Effect.interrupt
+                  : originalModify(ref, f),
+              ),
+            );
+          const closed = yield* Effect.exit(
+            manager.close({ threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID }),
+          );
+          expect(Exit.hasInterrupts(closed)).toBe(true);
+        }
+
+        // The session is still registered as exited, so reopening reuses its history with a new PTY.
+        yield* manager.open(openInput());
+        const reopenedProcess = ptyAdapter.processes[1]!;
+        const newSeen = yield* Deferred.make<void>();
+        const unsubNew = yield* manager.subscribe((event) =>
+          event.type === "output" && event.data.includes("NEW")
+            ? Deferred.succeed(newSeen, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+        );
+        reopenedProcess.emitData("NEW");
+        yield* Deferred.await(newSeen);
+        unsubNew();
+
+        yield* manager.close({ threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID });
+        const reopened = yield* manager.open(openInput());
+        expect(reopened.history).toBe("NEW");
+      }),
   );
 });

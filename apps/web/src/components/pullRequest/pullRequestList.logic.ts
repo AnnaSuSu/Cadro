@@ -12,7 +12,6 @@ import type {
   PullRequestAction,
   PullRequestActor,
   PullRequestDiffStat,
-  PullRequestInvolvement,
   PullRequestLabel,
   PullRequestListCursors,
   PullRequestListFilters,
@@ -23,7 +22,7 @@ import type {
 
 import { isStalePullRequestReply } from "@cadro/client-runtime/pull-request-reply";
 import { toSortableTimestamp } from "@cadro/client-runtime/state/thread-sort";
-import type { PullRequestListSort } from "./pullRequestListPreferences";
+import type { PullRequestListInvolvement, PullRequestListSort } from "./pullRequestListPreferences";
 
 export interface EnvironmentPullRequestEntry extends PullRequestListEntry {
   readonly environmentId: EnvironmentId;
@@ -227,8 +226,13 @@ export function matchesPullRequestQuery(entry: PullRequestListEntry, query: stri
 export function filterPullRequestsByInvolvement<Entry extends ScopedEntry>(
   entries: ReadonlyArray<Entry>,
   viewers: PullRequestViewers,
-  involvement: PullRequestInvolvement,
+  involvement: PullRequestListInvolvement,
 ): ReadonlyArray<Entry> {
+  if (involvement === "involved") {
+    return entries.filter(
+      (entry) => isAuthoredByViewer(entry, viewers) || entry.viewerReviewRequested,
+    );
+  }
   if (involvement === "reviewing") {
     return entries.filter((entry) => entry.viewerReviewRequested);
   }
@@ -308,6 +312,7 @@ export interface PullRequestStatsTarget {
   readonly input: {
     readonly refs: ReadonlyArray<{
       readonly projectId: ProjectId;
+      readonly host: string;
       readonly repository: string;
       readonly number: number;
     }>;
@@ -342,7 +347,7 @@ export function pullRequestStatsKeysToRequest(
         entry.additions === 0 &&
         entry.deletions === 0 &&
         !requested.has(key) &&
-        !statsByRow.has(pullRequestDiffStatKey(entry))
+        readPullRequestDiffStat(statsByRow, entry) === undefined
       );
     }),
   );
@@ -367,6 +372,7 @@ export function pullRequestStatsBatches(
       key,
       ref: {
         projectId: entry.projectId,
+        host: entry.host,
         repository: entry.repository,
         number: entry.number,
       },
@@ -453,6 +459,7 @@ export function partitionPullRequestsWithPriority<Entry extends PullRequestListE
   entries: ReadonlyArray<Entry>,
   authored: ReadonlyArray<Entry>,
   reviewRequested: ReadonlyArray<Entry>,
+  sortByRecency = true,
 ): ReadonlyArray<PullRequestGroup<Entry>> {
   // Matched by URL: each list may hold the pull request under a different environment.
   const authoredByKey = new Map(authored.map((entry) => [entry.url, entry]));
@@ -472,15 +479,19 @@ export function partitionPullRequestsWithPriority<Entry extends PullRequestListE
       others.push(entry);
     }
   }
+  const partitionEntries = (byUrl: ReadonlyMap<string, Entry>) => {
+    const rows = [...byUrl.values()];
+    return sortByRecency ? rows.toSorted(comparePullRequestsByRecency) : rows;
+  };
   return (
     [
       {
         key: "authored",
-        entries: [...authoredByKey.values()].toSorted(comparePullRequestsByRecency),
+        entries: partitionEntries(authoredByKey),
       },
       {
         key: "reviewRequested",
-        entries: [...reviewByKey.values()].toSorted(comparePullRequestsByRecency),
+        entries: partitionEntries(reviewByKey),
       },
       { key: "others", entries: others },
     ] as const
@@ -500,6 +511,8 @@ export function mergePullRequestDiffStats(
   stats: ReadonlyArray<{
     readonly environmentId: string;
     readonly projectId: string;
+    readonly host?: string | undefined;
+    readonly repository: string;
     readonly number: number;
     readonly additions: number;
     readonly deletions: number;
@@ -519,8 +532,19 @@ export function mergePullRequestDiffStats(
 export const pullRequestDiffStatKey = (row: {
   readonly environmentId: string;
   readonly projectId: string;
+  readonly host?: string | undefined;
+  readonly repository: string;
   readonly number: number;
-}) => `${row.environmentId} ${row.projectId} ${row.number}`;
+}) =>
+  `${row.environmentId} ${row.projectId} ${row.host?.toLowerCase() ?? ""} ${row.repository.toLowerCase()} ${row.number}`;
+
+/** Older servers send counts without a host; those stand for the repository on any host. */
+export const readPullRequestDiffStat = <Stat>(
+  statsByRow: ReadonlyMap<string, Stat>,
+  row: Parameters<typeof pullRequestDiffStatKey>[0],
+) =>
+  statsByRow.get(pullRequestDiffStatKey(row)) ??
+  statsByRow.get(pullRequestDiffStatKey({ ...row, host: undefined }));
 
 export interface MergedPullRequestList {
   readonly viewers: PullRequestViewers;
@@ -530,6 +554,59 @@ export interface MergedPullRequestList {
   readonly truncated: boolean;
   readonly nextCursors: Readonly<Record<string, PullRequestListCursors>>;
   readonly truncatedEnvironments: ReadonlyArray<string>;
+}
+
+export function combineInvolvedPullRequestLists(
+  authored: MergedPullRequestList | null,
+  reviewing: MergedPullRequestList | null,
+): MergedPullRequestList | null {
+  // Both scopes can carry a cursor for the same repository, so grow the limits together.
+  const nextCursors = {};
+  if (authored === null) return reviewing === null ? null : { ...reviewing, nextCursors };
+  if (reviewing === null) return { ...authored, nextCursors };
+
+  const providers = new Map(authored.providers.map((provider) => [provider.host, provider]));
+  for (const provider of reviewing.providers) {
+    const held = providers.get(provider.host);
+    providers.set(
+      provider.host,
+      held === undefined
+        ? provider
+        : {
+            ...(held.configured ? held : provider),
+            projectCount: Math.max(held.projectCount, provider.projectCount),
+            configured: held.configured || provider.configured,
+            searchesOnHost: held.searchesOnHost && provider.searchesOnHost,
+          },
+    );
+  }
+
+  const entries = new Map(authored.entries.map((entry) => [entry.url, entry]));
+  for (const entry of reviewing.entries) {
+    const held = entries.get(entry.url);
+    if (
+      held === undefined ||
+      (held.environmentId === entry.environmentId && comparePullRequestsByRecency(entry, held) < 0)
+    ) {
+      entries.set(entry.url, entry);
+    }
+  }
+
+  const errors = new Map<string, EnvironmentPullRequestError>();
+  for (const error of [...authored.errors, ...reviewing.errors]) {
+    errors.set(`${error.environmentId}:${error.projectId}:${error.message}`, error);
+  }
+  return {
+    viewers: { ...authored.viewers, ...reviewing.viewers },
+    providers: [...providers.values()],
+    entries: [...entries.values()].toSorted(comparePullRequestsByRecency),
+    errors: [...errors.values()],
+    truncated: authored.truncated || reviewing.truncated,
+    nextCursors,
+    truncatedEnvironments: [
+      ...new Set([...authored.truncatedEnvironments, ...reviewing.truncatedEnvironments]),
+    ],
+  };
 }
 
 export function mergePullRequestLists(
@@ -758,7 +835,7 @@ export function sortPullRequestGroups<Entry extends PullRequestListEntry>(
   sort: PullRequestListSort,
   searchText: string,
   hasMeasuredSize: (entry: Entry) => boolean = (entry) => entry.additions + entry.deletions > 0,
-  involvement: PullRequestInvolvement = "all",
+  involvement: PullRequestListInvolvement = "all",
 ): ReadonlyArray<PullRequestGroup<Entry>> {
   const sortWithinGroups = (rank: (entries: ReadonlyArray<Entry>) => ReadonlyArray<Entry>) =>
     groups.map((group) => ({ ...group, entries: rank(group.entries) }));
@@ -774,7 +851,7 @@ export function sortPullRequestGroups<Entry extends PullRequestListEntry>(
       key === "others" ? involvement : key === "authored" ? "authored" : "reviewing";
     return groups.map((group) => {
       const groupRole = role(group.key);
-      if (groupRole === "all") return group;
+      if (groupRole === "all" || groupRole === "involved") return group;
       const rank =
         groupRole === "authored"
           ? rankPullRequestsBlockedOnAuthor
@@ -813,7 +890,7 @@ export function withDiffStat<
   statsByRow: ReadonlyMap<string, { readonly additions: number; readonly deletions: number }>,
 ): Entry {
   if (entry.additions !== 0 || entry.deletions !== 0) return entry;
-  const stat = statsByRow.get(pullRequestDiffStatKey(entry));
+  const stat = readPullRequestDiffStat(statsByRow, entry);
   return stat === undefined ? entry : { ...entry, ...stat };
 }
 

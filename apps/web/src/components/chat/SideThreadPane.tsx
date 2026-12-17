@@ -9,7 +9,7 @@ import {
 import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@cadro/contracts";
 import { threadContextRecord } from "@cadro/shared/composerContextReferences";
 import { T, useGT } from "gt-react";
-import { Trash2Icon, XIcon } from "lucide-react";
+import { MessageSquarePlusIcon, Trash2Icon, XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
@@ -43,8 +43,7 @@ import { closeThreadFindIn } from "./threadFindStore";
 
 /**
  * A side chat or a subagent as a tab: the thread's own chat, which decides its bottom, the
- * composer or the read-only bar, as it does on the main screen. The tab names it and closes it,
- * so only a side chat, which has actions of its own, gets a header.
+ * composer or the read-only bar, as it does on the main screen.
  */
 export default function SideThreadPane(props: {
   /** The thread whose panel shows the tab. */
@@ -91,17 +90,25 @@ export default function SideThreadPane(props: {
   // A tab opens for side chats and subagents only, so an unloaded one is still one of them.
   const kind = sideThreadKindOf(thread) ?? "subagent";
   const isSideChat = kind === "side-chat";
+  const title =
+    thread === null
+      ? gt("Subagent")
+      : isSideChat
+        ? thread.title
+        : formatSubagentDisplayTitle(thread.title);
   const canOperate = useEnvironmentScope(parentRef.environmentId, AuthOrchestrationOperateScope);
   const deleteThread = useAtomCommand(threadEnvironment.delete, { reportFailure: false });
   const confirmThreadDelete = useClientSettings((settings) => settings.confirmThreadDelete);
   const [deleting, setDeleting] = useState(false);
   // Closing an unused side chat deletes it, which would leave the link unreadable.
-  const canAddToChat = shell !== null && shell.latestUserMessageAt !== null;
+  const canAddToChat = isSideChat
+    ? shell !== null && shell.latestUserMessageAt !== null
+    : thread !== null && renderState !== "missing";
   const addToChat = () => {
     if (!canAddToChat) return;
     useComposerDraftStore
       .getState()
-      .addThreadContexts(parentRef, [threadContextRecord(threadRef, shell.title)], {
+      .addThreadContexts(parentRef, [threadContextRecord(threadRef, title)], {
         insertAtCaret: false,
       });
   };
@@ -142,62 +149,60 @@ export default function SideThreadPane(props: {
     }
   };
 
-  const title =
-    thread === null
-      ? isSideChat
-        ? gt("Side chat")
-        : gt("Subagent")
-      : isSideChat
-        ? thread.title
-        : formatSubagentDisplayTitle(thread.title);
-
   return (
     <div
       data-side-chat-pane={threadId}
       data-testid="side-thread-pane"
       className="flex h-full min-h-0 flex-col"
     >
-      {isSideChat ? (
-        <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border pr-1 pl-3">
-          <h2 className="min-w-0 flex-1 truncate text-xs font-medium">{title}</h2>
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  aria-disabled={!canAddToChat || undefined}
-                  onClick={addToChat}
-                >
-                  <T>Add to chat</T>
-                </Button>
-              }
-            />
-            <TooltipPopup side="bottom">
-              {canAddToChat
+      <div
+        className={`flex h-9 shrink-0 items-center gap-1 border-b border-border pl-3 ${isSideChat ? "pr-1" : "pr-1.5"}`}
+      >
+        <h2 className="min-w-0 flex-1 truncate text-xs font-medium">{title}</h2>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant="ghost"
+                size="xs"
+                aria-disabled={!canAddToChat || undefined}
+                onClick={addToChat}
+              >
+                {isSideChat ? null : <MessageSquarePlusIcon aria-hidden />}
+                <T>Add to chat</T>
+              </Button>
+            }
+          />
+          <TooltipPopup side="bottom">
+            {!isSideChat
+              ? gt("Adds this subagent to the main thread's next message.")
+              : canAddToChat
                 ? gt("Adds this side chat to the main thread's next message.")
                 : gt("Available after the first message.")}
-            </TooltipPopup>
-          </Tooltip>
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            aria-label={gt("Delete side chat")}
-            disabled={!canOperate || shell === null || deleting}
-            onClick={() => void deleteSideChat()}
-          >
-            <Trash2Icon />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            aria-label={gt("Close side chat")}
-            onClick={props.onClose}
-          >
-            <XIcon />
-          </Button>
-        </div>
-      ) : null}
+          </TooltipPopup>
+        </Tooltip>
+        {isSideChat ? (
+          <>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              aria-label={gt("Delete side chat")}
+              disabled={!canOperate || shell === null || deleting}
+              onClick={() => void deleteSideChat()}
+            >
+              <Trash2Icon />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              aria-label={gt("Close side chat")}
+              onClick={props.onClose}
+            >
+              <XIcon />
+            </Button>
+          </>
+        ) : null}
+      </div>
       {renderState === "missing" ? (
         <p className="p-3 text-xs text-muted-foreground">
           {isSideChat ? (

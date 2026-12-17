@@ -77,12 +77,12 @@ const accessToken = (token: string, scope = AuthStandardClientScopes.join(" ")) 
     scope,
   });
 
-
 const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (input: {
   readonly responses: ReadonlyArray<RecordedResponse>;
   /** Answers every descriptor read, so one that runs beside a ticket does not shift `responses`. */
   readonly descriptor?: object;
   readonly credentials?: ReadonlyArray<readonly [string, ConnectionCredential]>;
+  readonly directWebSocketHeaders?: boolean;
 }) {
   const proofInputs = yield* Ref.make<
     ReadonlyArray<{
@@ -100,7 +100,11 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
         Effect.as(`proof:${proofInput.url}`),
       ),
   });
-  const layer = RemoteEnvironmentAuthorization.layer.pipe(
+  const authLayer =
+    input.directWebSocketHeaders === true
+      ? RemoteEnvironmentAuthorization.layerWithOptions({ directWebSocketHeaders: true })
+      : RemoteEnvironmentAuthorization.layer;
+  const layer = authLayer.pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         RpcHttp.layerRemoteHttpClient(fetch.fetchFn),
@@ -125,7 +129,6 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
     fetch,
   };
 });
-
 
 const prepareDirectBearer = Effect.fn("TestRemoteAuthorization.prepareDirectBearer")(function* (
   harness: Effect.Success<ReturnType<typeof makeHarness>>,
@@ -182,7 +185,13 @@ const prepareDirectBearer = Effect.fn("TestRemoteAuthorization.prepareDirectBear
 });
 
 describe("RemoteEnvironmentAuthorization", () => {
-  it.effect("prepares a cold direct bearer connection with one descriptor request", () =>
+  it.effect.each([
+    { label: "mints a WebSocket ticket by default", directWebSocketHeaders: false },
+    {
+      label: "sends Bearer headers when directWebSocketHeaders is enabled",
+      directWebSocketHeaders: true,
+    },
+  ])("prepares a cold direct bearer connection ($label)", ({ directWebSocketHeaders }) =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
         responses: [
@@ -190,20 +199,30 @@ describe("RemoteEnvironmentAuthorization", () => {
             ...DESCRIPTOR,
             orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
           }),
-          websocketTicket("cold-ticket"),
+          ...(directWebSocketHeaders ? [] : [websocketTicket("cold-ticket")]),
         ],
+        ...(directWebSocketHeaders ? { directWebSocketHeaders: true } : {}),
       });
 
       const [prepared] = yield* prepareDirectBearer(harness, 1);
 
       expect(prepared).toMatchObject({
         _tag: "Success",
-        success: { socketUrl: expect.stringContaining("wsTicket=cold-ticket") },
+        success: directWebSocketHeaders
+          ? {
+              socketUrl: expect.stringContaining(`${ENDPOINT.wsBaseUrl}/ws?`),
+              socketHeaders: { authorization: "Bearer bearer-token" },
+            }
+          : { socketUrl: expect.stringContaining("wsTicket=cold-ticket") },
       });
-      expect(harness.fetch.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
-        "/.well-known/cadro/environment",
-        "/api/auth/websocket-ticket/rpc",
-      ]);
+      if (directWebSocketHeaders && prepared?._tag === "Success") {
+        expect(prepared.success.socketUrl).not.toContain("wsTicket=");
+      }
+      expect(harness.fetch.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(
+        directWebSocketHeaders
+          ? ["/.well-known/cadro/environment"]
+          : ["/.well-known/cadro/environment", "/api/auth/websocket-ticket/rpc"],
+      );
     }),
   );
 

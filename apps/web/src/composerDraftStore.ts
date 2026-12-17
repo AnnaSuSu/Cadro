@@ -1,110 +1,110 @@
 import {
-composerFileAttachmentMimeType,
-composerImageDedupKey,
-rememberComposerImageBytes,
+  composerFileAttachmentMimeType,
+  composerImageDedupKey,
+  rememberComposerImageBytes,
 } from "./components/chat/composerAttachmentFiles";
 import { elementContextToPreviewAnnotation } from "./lib/elementContext";
 import {
-ResponseContextRecord,
-ElementContextDetails,
-DEFAULT_MODEL,
-DEFAULT_MODEL_BY_PROVIDER,
-defaultInstanceIdForDriver,
-EnvironmentId,
-ModelSelection,
-ProjectId,
-ProviderInstanceId,
-ProviderInteractionMode,
-ProviderDriverKind,
-ProviderOptionSelection,
-PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-ProviderOptionSelections,
-PreviewAnnotationPayloadSchema,
-PastedTextAttachmentSource,
-type PreviewAnnotationPayload,
-RuntimeMode,
-ThreadContextRecord,
-EnvironmentContextRecord,
-type ServerProvider,
-type ScopedProjectRef,
-type ScopedThreadRef,
-ThreadId,
-SnapShotSource,
+  ResponseContextRecord,
+  ElementContextDetails,
+  DEFAULT_MODEL,
+  DEFAULT_MODEL_BY_PROVIDER,
+  defaultInstanceIdForDriver,
+  EnvironmentId,
+  ModelSelection,
+  ProjectId,
+  ProviderInstanceId,
+  ProviderInteractionMode,
+  ProviderDriverKind,
+  ProviderOptionSelection,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  ProviderOptionSelections,
+  PreviewAnnotationPayloadSchema,
+  PastedTextAttachmentSource,
+  type PreviewAnnotationPayload,
+  RuntimeMode,
+  ThreadContextRecord,
+  EnvironmentContextRecord,
+  type ServerProvider,
+  type ScopedProjectRef,
+  type ScopedThreadRef,
+  ThreadId,
+  SnapShotSource,
 } from "@cadro/contracts";
 import {
-parseScopedProjectKey,
-parseScopedThreadKey,
-scopedProjectKey,
-scopeProjectRef,
-scopedThreadKey,
-scopeThreadRef,
+  parseScopedProjectKey,
+  parseScopedThreadKey,
+  scopedProjectKey,
+  scopeProjectRef,
+  scopedThreadKey,
+  scopeThreadRef,
 } from "@cadro/client-runtime/environment";
 import * as Schema from "effect/Schema";
 import * as Equal from "effect/Equal";
 import * as Effect from "effect/Effect";
 import { DeepMutable } from "effect/Types";
 import {
-createModelSelection,
-draftModelPickMatchesThread,
-normalizeCustomModelSlug,
-normalizeModelSlug,
+  createModelSelection,
+  draftModelPickMatchesThread,
+  normalizeCustomModelSlug,
+  normalizeModelSlug,
 } from "@cadro/shared/model";
-import { AsyncResult,Atom,type AtomRegistry } from "effect/reactivity";
+import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 import * as Option from "effect/Option";
 import type {
-EnvironmentShellState,
-EnvironmentThreadShell,
+  EnvironmentShellState,
+  EnvironmentThreadShell,
 } from "@cadro/client-runtime/state/shell";
 import { waitForDraftHeroTransition } from "./components/chat/draftHeroTransition";
 import { getLocalStorageItem } from "./hooks/useLocalStorage";
 import { readThreadPreviewState } from "./previewStateStore";
 import {
-readInstanceCustomModels,
-resolveAppModelSelection,
-resolveAppModelSelectionForInstance,
+  readInstanceCustomModels,
+  resolveAppModelSelection,
+  resolveAppModelSelectionForInstance,
 } from "./modelSelection";
 import {
-DEFAULT_INTERACTION_MODE,
-DEFAULT_RUNTIME_MODE,
-type ChatFileAttachment,
-type ChatImageAttachment,
-videoMimeType,
+  DEFAULT_INTERACTION_MODE,
+  DEFAULT_RUNTIME_MODE,
+  type ChatFileAttachment,
+  type ChatImageAttachment,
+  videoMimeType,
 } from "./types";
 import {
-type TerminalContextDraft,
-migrateLegacyTerminalContextPlaceholders,
-normalizeTerminalContextText,
+  type TerminalContextDraft,
+  migrateLegacyTerminalContextPlaceholders,
+  normalizeTerminalContextText,
 } from "./lib/terminalContext";
 import {
-appendInlineContextReference,
-type ComposerContextReference,
-ensureInlineContextReferences,
-formatInlineContextReference,
-removeInlineContextReference,
+  appendInlineContextReference,
+  type ComposerContextReference,
+  ensureInlineContextReferences,
+  formatInlineContextReference,
+  removeInlineContextReference,
 } from "./lib/composerContextReferences";
 import {
-fileContextReference,
-previewAnnotationContextId,
-previewAnnotationContextReference,
-reviewCommentContextId,
-reviewCommentContextReference,
-terminalContextReference,
-threadContextReference,
-environmentContextReference,
+  fileContextReference,
+  previewAnnotationContextId,
+  previewAnnotationContextReference,
+  reviewCommentContextId,
+  reviewCommentContextReference,
+  terminalContextReference,
+  threadContextReference,
+  environmentContextReference,
 } from "./lib/composerContextRecords";
 import { create } from "zustand";
-import { persist,type PersistStorage,type StorageValue } from "zustand/middleware";
+import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 import { useShallow } from "zustand/react/shallow";
 import { draftModelSelectionApplies } from "./lib/chatThreadActions";
-import { createDeferredStorage,createMemoryStorage } from "./lib/storage";
+import { createDeferredStorage, createMemoryStorage } from "./lib/storage";
 import { getDefaultServerModel } from "./providerModels";
 import {
-replaceComposerContextReferences,
-toComposerContextId,
-toKindScopedComposerContextId,
+  replaceComposerContextReferences,
+  toComposerContextId,
+  toKindScopedComposerContextId,
 } from "@cadro/shared/composerContextReferences";
 import { UnifiedSettings } from "@cadro/contracts/settings";
-import { ReviewCommentContextSchema,type ReviewCommentContext } from "./reviewCommentContext";
+import { ReviewCommentContextSchema, type ReviewCommentContext } from "./reviewCommentContext";
 
 const isElementContextDetails = Schema.is(ElementContextDetails);
 const isRuntimeMode = Schema.is(RuntimeMode);
@@ -3313,8 +3313,9 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           });
         },
         setPrompt: (threadRef, prompt) => {
-          const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
-          if (threadKey.length === 0) {
+          const current = get();
+          const threadKey = resolveComposerDraftKey(current, threadRef);
+          if (!threadKey || (current.draftsByThreadKey[threadKey]?.prompt ?? "") === prompt) {
             return;
           }
           set((state) => {
@@ -4746,9 +4747,11 @@ export function useComposerThreadDraft(threadRef: ComposerThreadTarget): Compose
   });
 }
 
-export function useThreadHasUnsentDraft(threadRef: ScopedThreadRef): boolean {
+export function useThreadHasUnsentDraft(threadRef: ScopedThreadRef | null): boolean {
   return useComposerDraftStore((state) =>
-    composerDraftHasUserContent(getComposerDraftState(state, threadRef)),
+    threadRef === null
+      ? false
+      : composerDraftHasUserContent(getComposerDraftState(state, threadRef)),
   );
 }
 

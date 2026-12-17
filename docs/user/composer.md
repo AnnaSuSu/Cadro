@@ -47,6 +47,9 @@ apply, including images already in the conversation. A video attachment gives
 the agent a file path; only [Antigravity](./providers-antigravity.md#skills-and-attachments)
 sends supported videos to Gemini models as video.
 
+On desktop in **Full access**, an oversized local file becomes a path reference
+when the thread runs on this computer. The agent can then read the file in place.
+
 Uploads begin when you add an attachment. All uploads must finish before the
 message can send. Retry or remove a failed upload. On web and desktop, reloading
 before an upload finishes requires you to attach that file again.
@@ -57,6 +60,10 @@ library; photos over the image limit are also resized to fit. On mobile, you can
 also send files to T3 Code through another app's system share sheet.
 On Android, you can also drag images from another app into the message input
 in split screen.
+
+In the desktop app, when the thread's environment runs on this computer, drag a
+folder onto the composer or choose **Folder…** from the attach button. Cadro
+adds the folder path and the agent reads it in place.
 
 See [images and videos](#images-and-videos-in-messages) for previewing and saving media.
 
@@ -77,21 +84,11 @@ If your **Send shortcut** requires `Cmd+Enter` or `Ctrl+Enter`, that shortcut us
 your default follow-up behavior; add **Shift** to use the opposite action. This
 applies only to multiline messages when you choose the multiline send option.
 
-Use `Cmd+Shift+Enter` on macOS or `Ctrl+Shift+Enter` on Windows and Linux to send
-the oldest queued message as a steer. This leaves the current draft intact and
-requires an active turn that supports steering. If that shortcut sends the opposite
-action for your draft, move focus outside the composer to steer the queued message. Change
-`thread.steerQueuedMessage` in **Settings → Keybindings** to use another shortcut. To make
-`Cmd+Enter` or `Ctrl+Enter` steer the oldest queued message when the composer is empty, add
-this rule to your [keybindings file](keybindings.md#edit-the-configuration-file):
-
-```json
-{
-  "key": "mod+enter",
-  "command": "thread.steerQueuedMessage",
-  "when": "composerFocus && turnRunning && composerEmpty"
-}
-```
+Press `Ctrl+Enter` to send the oldest queued message. It works outside the
+terminal and other text inputs, while typing in the composer on macOS, and
+when the composer is empty on Windows and Linux. `Cmd+Shift+Enter` on macOS or
+`Ctrl+Shift+Enter` on Windows and Linux can also send the first queued message.
+Change the binding in **Settings → Keybindings**.
 
 Press `Option+Up` on macOS or `Alt+Up` on Windows and Linux with the cursor at the
 start of the composer to edit the most recently queued message. Change
@@ -142,8 +139,8 @@ Leaving reasoning level or service tier unset uses the provider's own configurat
 
 ## Quote an assistant response
 
-On web and desktop, select text within one assistant response and choose
-**Cite in composer**. You can add a comment about the quote and write instructions
+On web and desktop, select text within one assistant response or an expanded
+proposed plan and choose **Cite in composer**. You can add a comment about the quote and write instructions
 around it.
 
 Select the quote in a draft or sent message to return to its source. If the source
@@ -368,6 +365,10 @@ by any part of its pull request numbers. A complete number is also resolved dire
 pull request is older than the recent list. Type a single word after `#` to search pull requests in
 the repository by text. Choose a result to insert it as a chip.
 
+Type `@` and part of a project name to reference its folder. Projects on the
+thread's machine appear by their full paths, including projects outside the
+current workspace. The thread keeps its workspace and file access permissions.
+
 Another thread can be context too. Type `@` followed by part of its title to pick one from
 the same server, or from a machine it links to while the Linked environments beta is on; those
 show the machine's name. On web and desktop you can also drag a thread out of the sidebar and
@@ -415,7 +416,8 @@ highlighting; Markdown, HTML, CSV, and TSV offer rendered and raw views. Audio f
 playback controls. Large text files show a limited preview; save the file to read it in full.
 
 On web and desktop, files open beside the conversation with the same controls as a workspace
-file: a header row with the view toggle, **Copy contents** and **Save file**. On mobile, documents
+file: a header row with the view toggle, **Copy contents** and **Save file**. Choose
+**Add to chat** in a sent attachment's preview to bring a copy into your draft. On mobile, documents
 open in the same file screen as workspace files; its menu holds **Copy contents**, **Save or
 share** and **Open in file viewer**. Pictures, videos and PDFs keep their native viewers, and
 other document formats such as Word or Pages open in the device's own viewer when it has one.
@@ -428,7 +430,8 @@ save, or add it to chat.
 Select an image or video attachment or link to preview it. Playback support depends
 on your browser or device; save an unsupported video to open it in another app.
 
-On web and desktop, right-click media to save it or copy its path or URL. On mobile,
+On web and desktop, right-click media to save it or copy its path or URL. The full-size
+preview also offers **Add to chat**. On mobile,
 touch and hold an image or video thumbnail and choose **Save or share**. On iOS,
 return to the thumbnail to open this menu after watching a full-screen video.
 

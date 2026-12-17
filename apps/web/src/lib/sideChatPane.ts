@@ -16,6 +16,7 @@ import type { useNavigate } from "@tanstack/react-router";
 import { getClientSettings } from "../hooks/useSettings";
 import { linkedThreadRouteParams } from "../linkedThreadSurface";
 import { rightPanelHostRef, useRightPanelStore } from "../rightPanelStore";
+import { useWorkspaceTilingStore } from "../workspaceTilingStore";
 
 /** Whether an event started in the side chat pane (`data-side-chat-pane`), which the main chat ignores. */
 export function isInSideChatPane(target: EventTarget | null): boolean {
@@ -35,16 +36,21 @@ export interface SideChatParentPanel {
 }
 
 /**
- * Where opening `threadRef` should route. A side chat shows as a tab of its parent, so this opens
- * that tab and returns the parent; any other thread returns `threadRef`.
+ * Where opening `threadRef` should route. A side chat opens beside its parent, returning the
+ * parent's route for a panel tab or null when a workspace floating window handles the open.
  */
 export function resolveThreadOpenRoute(
   threadRef: ScopedThreadRef,
   thread: Pick<OrchestrationV2ThreadShell, "lineage"> | null,
-): ScopedThreadRef {
+): ScopedThreadRef | null {
   const parentThreadId = thread?.lineage.sideChat === true ? thread.lineage.parentThreadId : null;
   if (parentThreadId === null) return threadRef;
   const parentRef = scopeThreadRef(threadRef.environmentId, parentThreadId);
+  const tiling = useWorkspaceTilingStore.getState();
+  if (tiling.tiledActive) {
+    tiling.openFloatingThread(threadRef, parentRef);
+    return null;
+  }
   useRightPanelStore.getState().openThread(parentRef, threadRef.threadId);
   return parentRef;
 }
@@ -79,7 +85,9 @@ export function openSideThread(input: {
     panelAvailable: canOpenThreadInPanel(threadRef, panelRef),
   });
   if (target === "panel" && panelRef !== null) {
-    useRightPanelStore.getState().openThread(panelRef, threadRef.threadId);
+    const tiling = useWorkspaceTilingStore.getState();
+    if (tiling.tiledActive) tiling.openFloatingThread(threadRef, panelRef);
+    else useRightPanelStore.getState().openThread(panelRef, threadRef.threadId);
   } else {
     input.navigate(threadRef);
   }

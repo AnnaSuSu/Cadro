@@ -198,6 +198,9 @@ const makeHarness = (
         .subscribe("owner")
         .pipe(Stream.filter(predicate), Stream.runHead, Effect.map(Option.getOrThrow));
     const phase = (phase: ProviderAuthState["phase"]) => state((value) => value.phase === phase);
+    yield* Effect.yieldNow;
+    assert.strictEqual(runtimes, 0);
+    yield* controller.refreshMethods!;
     yield* state((value) => (value.methods?.length ?? 0) > 0);
     return {
       controller,

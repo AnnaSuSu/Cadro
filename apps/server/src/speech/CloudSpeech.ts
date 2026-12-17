@@ -32,6 +32,8 @@ const endpoints = {
   xai: { url: "https://api.x.ai/v1/stt", model: "grok-voice-transcribe-2.0" },
   openrouter: { url: "https://openrouter.ai/api/v1/audio/transcriptions" },
 };
+const OPENAI_TRANSCRIBE_PROMPT =
+  "Software engineering dictation. The speaker mixes Simplified Chinese with English programming terms; keep English technical terms in English and Chinese in Simplified Chinese.";
 const OPENROUTER_CATALOG_URL =
   "https://openrouter.ai/api/v1/models?output_modalities=transcription&zdr=true";
 const isApiKey = Schema.is(CloudSpeechApiKey);
@@ -74,7 +76,15 @@ function audioBody(
 ) {
   const form = new FormData();
   form.set("model", endpoints[provider].model);
-  if (language !== "auto") form.set(provider === "openai" ? "languages[]" : "language", language);
+  if (provider === "openai") {
+    // Steer gpt-transcribe toward coding dictation and zh/en code-switching.
+    form.set("prompt", OPENAI_TRANSCRIBE_PROMPT);
+    for (const entry of language === "auto" || language === "zh" ? ["zh", "en"] : [language]) {
+      form.append("languages[]", entry);
+    }
+  } else if (language !== "auto") {
+    form.set("language", language);
+  }
   for (const term of speechRecognitionWords(
     options.speechHints,
     options.speechCustomWords.map(({ term }) => term),

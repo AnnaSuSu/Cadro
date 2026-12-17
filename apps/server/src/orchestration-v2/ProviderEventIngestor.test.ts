@@ -236,7 +236,7 @@ function threadCreatedEvent(
 
 const layer = it.layer(layerTest);
 
-it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the snapshot", () =>
+it.effect("takes a hub's reset for an unreset usage_limit, without refreshing the snapshot", () =>
   Effect.gen(function* () {
     const refreshed = yield* Deferred.make<void>();
     const adapter = yield* ProviderAdapter.ProviderAdapterV2.pipe(
@@ -336,9 +336,9 @@ it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the sn
           );
         }
       }
-      assert.deepEqual(lookups, [instance.instanceId, instance.instanceId]);
+      assert.deepEqual(lookups, [instance.instanceId]);
       assert.deepEqual(hubLookups, [["cursor", "http://hub.test:8317", "gpt-5.4"]]);
-      yield* Deferred.await(refreshed);
+      assert.isFalse(yield* Deferred.isDone(refreshed));
     }).pipe(
       Effect.provide(makeLayerTest(layerTestEventSink, instances)),
       Effect.provideService(UsageLimitResetFallback, {
@@ -1722,7 +1722,7 @@ layer("ProviderEventIngestorV2", (it) => {
     }),
   );
 
-  it.effect("keeps a steered message pending until the provider reports it read", () =>
+  it.effect.each([false, true])("orders a pending steer when read (%s)", (atPromptStart) =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
       const eventSink = yield* EventSink.EventSinkV2;
@@ -1779,13 +1779,46 @@ layer("ProviderEventIngestorV2", (it) => {
           runId,
           messageId,
           status,
+          ...(atPromptStart && status === "completed" ? { atPromptStart: true } : {}),
         });
 
       yield* ingest({ type: "turn_item.updated", driver: CODEX_DRIVER, turnItem: steer });
       yield* steerUpdated("pending");
       assert.deepInclude(yield* projected, { status: "pending", completedAt: null });
+      const firstPosition = (yield* projected)!.ordinal;
+      const answer: OrchestrationV2TurnItem = {
+        id: TurnItemId.make("turn-item:answer-before-steer"),
+        threadId: steer.threadId,
+        runId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 0,
+        status: "completed",
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "assistant_message",
+        messageId: MessageId.make("message:answer-before-steer"),
+        text: "Answer to the original prompt.",
+        streaming: false,
+        phase: "final_answer",
+      };
+      yield* ingest({ type: "turn_item.updated", driver: CODEX_DRIVER, turnItem: answer });
+      const answerPosition = (yield* projectionStore.getTurnItem({
+        threadId: steer.threadId,
+        itemId: answer.id,
+      }))!.ordinal;
+      assert.isAbove(answerPosition, firstPosition);
       yield* steerUpdated("completed");
-      assert.equal((yield* projected)?.status, "completed");
+      const readSteer = yield* projected;
+      assert.equal(readSteer?.status, "completed");
+      assert.equal(readSteer?.ordinal, atPromptStart ? answerPosition + 1 : firstPosition);
+      yield* steerUpdated("completed");
+      assert.equal((yield* projected)?.ordinal, readSteer?.ordinal);
     }),
   );
 

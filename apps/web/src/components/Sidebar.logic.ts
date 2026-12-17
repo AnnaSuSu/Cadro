@@ -24,6 +24,7 @@ import {
   type ResolvedKeybindingsConfig,
   type ScopedThreadRef,
   type ThreadId,
+  type ThreadWorkspaceDestination,
 } from "@cadro/contracts";
 import type { SidebarProjectSortOrder, SidebarThreadSortOrder } from "@cadro/contracts/settings";
 import type { AsyncResult } from "effect/reactivity";
@@ -40,6 +41,7 @@ import {
   type ThreadSortInput,
 } from "@cadro/client-runtime/state/thread-sort";
 import type { SidebarThreadSummary, Thread } from "../types";
+import type { SidebarProjectSnapshot } from "../sidebarProjectGrouping";
 import { normalizeSearchText } from "../lib/utils";
 import { isLatestRunSettled } from "../session-logic";
 import { THREAD_STATUS_TEXT } from "@cadro/client-runtime/state/thread-activity-announcement";
@@ -1066,6 +1068,51 @@ export function sidebarFolderExpansionKeys(group: {
     ...group.memberProjects.map((member) => member.physicalProjectKey),
     ...group.memberProjects.map((member) => legacyProjectCwdPreferenceKey(member.workspaceRoot)),
   ];
+}
+
+export interface SidebarProjectDropPlan {
+  readonly targetGroup: SidebarProjectSnapshot;
+  readonly moves: ReadonlyArray<{
+    readonly thread: SidebarThreadSummary;
+    readonly target: ThreadWorkspaceDestination;
+  }>;
+}
+
+export function resolveSidebarProjectDropPlan({
+  threads,
+  targetGroup,
+  canMoveInEnvironment,
+}: {
+  readonly threads: readonly SidebarThreadSummary[];
+  readonly targetGroup: SidebarProjectSnapshot;
+  readonly canMoveInEnvironment: (environmentId: EnvironmentId) => boolean;
+}): SidebarProjectDropPlan | null {
+  if (targetGroup.archived) return null;
+  const moves: Array<SidebarProjectDropPlan["moves"][number]> = [];
+  for (const thread of threads) {
+    if (
+      thread.lineage.relationshipToParent === "subagent" ||
+      !canMoveInEnvironment(thread.environmentId) ||
+      targetGroup.memberProjectRefs.some(
+        (ref) => ref.environmentId === thread.environmentId && ref.projectId === thread.projectId,
+      )
+    )
+      continue;
+    const member = targetGroup.memberProjects.find(
+      (project) =>
+        project.environmentId === thread.environmentId &&
+        project.archivedAt == null &&
+        project.isScratch === targetGroup.isScratch,
+    );
+    if (!member || member.id === thread.projectId) continue;
+    moves.push({
+      thread,
+      target: targetGroup.isScratch
+        ? { type: "scratch" }
+        : { type: "project", projectId: member.id },
+    });
+  }
+  return moves.length > 0 ? { targetGroup, moves } : null;
 }
 
 /**

@@ -9,7 +9,6 @@ import {
   type UnifiedSettings,
 } from "@cadro/contracts";
 import * as Cause from "effect/Cause";
-import * as Duration from "effect/Duration";
 import { AsyncResult, type Atom } from "effect/reactivity";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -605,75 +604,17 @@ describe("EnvironmentProviderSettings instance removal", () => {
   });
 });
 
-describe("EnvironmentProviderSettings health check interval", () => {
-  it("commits interval drafts on blur and Enter and allows retrying rejected edits", async () => {
-    await setup();
-    await using _screen = await render(panel());
-    const input = page.getByRole("textbox", { name: "Provider health check interval in seconds" });
-
-    await userEvent.type(input, "{ArrowUp}{ArrowDown}");
-    expect(
-      state.updateSettings.mock.calls.map(([patch]) =>
-        Duration.toSeconds(patch.backgroundActivity.overrides.providerHealthRefreshInterval),
-      ),
-    ).toEqual([330, 300]);
-    state.updateSettings.mockClear();
-
-    // Replacing 300 with 120 passes through 30, 3, an empty field, 1 and 12.
-    await userEvent.type(input, "{Backspace}{Backspace}{Backspace}120");
-    await expect.element(input).toHaveValue("120");
-    expect(state.updateSettings).not.toHaveBeenCalled();
-
-    await userEvent.tab();
-    expect(
-      state.updateSettings.mock.calls.map(([patch]) =>
-        Duration.toSeconds(patch.backgroundActivity.overrides.providerHealthRefreshInterval),
-      ),
-    ).toEqual([120]);
-
-    await act(() => state.updateSettings.mock.calls.at(-1)?.[1]?.onFailed?.());
-    await expect.element(input).toHaveValue("300");
-    await userEvent.type(input, "{Backspace}{Backspace}{Backspace}120");
-    // An Enter that confirms an IME candidate must not commit.
-    for (const composition of [
-      { isComposing: true, keyCode: 13 },
-      { isComposing: false, keyCode: 229 },
-    ]) {
-      await act(() =>
-        input.element().dispatchEvent(
-          new KeyboardEvent("keydown", {
-            key: "Enter",
-            ...composition,
-            bubbles: true,
-            cancelable: true,
-          }),
-        ),
-      );
-    }
-    expect(state.updateSettings).toHaveBeenCalledTimes(1);
-    await userEvent.keyboard("{Enter}");
-    await expect.element(input).toHaveFocus();
-    expect(
-      state.updateSettings.mock.calls.map(([patch]) =>
-        Duration.toSeconds(patch.backgroundActivity.overrides.providerHealthRefreshInterval),
-      ),
-    ).toEqual([120, 120]);
-
-    const rejectPrevious = state.updateSettings.mock.calls.at(-1)?.[1]?.onFailed;
-    await userEvent.type(input, "{ArrowUp}");
-    await act(() => rejectPrevious?.());
-    await expect.element(input).toHaveValue("150");
-  });
-
-  it("restores the saved interval when a cleared field loses focus", async () => {
-    await setup();
-    await using _screen = await render(panel());
-    const input = page.getByRole("textbox", { name: "Provider health check interval in seconds" });
-
-    await userEvent.type(input, "{Backspace}{Backspace}{Backspace}");
-    await userEvent.tab();
-
-    await expect.element(input).toHaveValue("300");
-    expect(state.updateSettings).not.toHaveBeenCalled();
+it("refreshes the selected environment only on request", async () => {
+  await setup();
+  await setProviders([provider()]);
+  await using _screen = await render(panel());
+  const refresh = page.getByRole("button", { name: /Refresh provider status/ });
+  await expect.element(refresh).toBeVisible();
+  expect(page.getByRole("textbox", { name: /Provider health check interval/ }).query()).toBeNull();
+  expect(state.refresh).not.toHaveBeenCalled();
+  await userEvent.click(refresh);
+  expect(state.refresh).toHaveBeenCalledExactlyOnceWith({
+    environmentId: "remote-device",
+    input: { refreshModels: true, reloadSecrets: true },
   });
 });

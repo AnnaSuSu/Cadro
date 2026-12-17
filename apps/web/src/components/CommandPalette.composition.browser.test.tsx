@@ -2,7 +2,16 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@cadro/shared/keybindings";
 import { DEFAULT_CLIENT_SETTINGS } from "@cadro/contracts/settings";
-import { AuthOrchestrationOperateScope, AuthSourceControlWriteScope } from "@cadro/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthSourceControlWriteScope,
+  EnvironmentId,
+  ThreadId,
+} from "@cadro/contracts";
+import { scopeThreadRef } from "@cadro/client-runtime/environment";
+import { filesystemEnvironment } from "../state/filesystem";
+import { projectEnvironment } from "../state/projects";
+import { openThreadWorkspaceDialog } from "../state/threadWorkspace";
 import { act, render } from "../../test/render";
 import { CommandPalette } from "./CommandPalette";
 import { openCommandPalette } from "../commandPaletteBus";
@@ -11,10 +20,16 @@ import { primaryServerKeybindingsAtom } from "../state/server";
 const scopes = vi.hoisted(() => ({
   denied: undefined as string | undefined,
   sourceControl: undefined as unknown,
+  hasRemote: false,
+  browse: vi.fn().mockResolvedValue({ _tag: "Success", value: { entries: [] } }),
+  moveWorkspace: vi.fn().mockResolvedValue({ _tag: "Success" }),
 }));
 const setup = (deniedScope?: string, sourceControl?: unknown) => {
   scopes.denied = deniedScope;
   scopes.sourceControl = sourceControl;
+  scopes.hasRemote = false;
+  scopes.browse.mockClear();
+  scopes.moveWorkspace.mockClear();
 };
 const githubAvailable = {
   versionControlSystems: [],
@@ -69,11 +84,17 @@ vi.mock("../hooks/useOpenPanelPullRequestUrl", () => ({ useOpenPanelPullRequestU
 vi.mock("../connection/useDesktopLocalBootstraps", () => ({ useDesktopLocalBootstraps: () => [] }));
 vi.mock("../state/use-atom-command", () => ({
   // The add-project destination step starts a clone and follows its project id.
-  useAtomCommand: () => async () => ({ _tag: "Success", value: { projectId: "project-cloned" } }),
+  useAtomCommand: (command: unknown) =>
+    command === projectEnvironment.moveThreadWorkspace
+      ? scopes.moveWorkspace
+      : async () => ({ _tag: "Success", value: { projectId: "project-cloned" } }),
 }));
 vi.mock("../state/use-atom-query-runner", () => ({
   // Doubles as the add-project folder scan, which finds nothing to track.
-  useAtomQueryRunner: () => async () => ({ _tag: "Success", value: { folders: [] } }),
+  useAtomQueryRunner: (family: unknown) =>
+    family === filesystemEnvironment.browse
+      ? scopes.browse
+      : async () => ({ _tag: "Success", value: { folders: [] } }),
 }));
 vi.mock("../state/environments", async (original) => ({
   ...(await original<typeof import("../state/environments")>()),
@@ -90,6 +111,20 @@ vi.mock("../state/environments", async (original) => ({
           newProjectsRoot: "/workspace/",
         },
       },
+      ...(scopes.hasRemote
+        ? [
+            {
+              environmentId: "remote",
+              label: "Build machine",
+              connection: { phase: "connected" },
+              entry: { target: { _tag: "BearerConnectionTarget", connectionId: "saved:remote" } },
+              serverConfig: {
+                environment: { platform: { os: "linux" }, capabilities: {} },
+                settings: { addProjectBaseDirectory: "/remote/" },
+              },
+            },
+          ]
+        : []),
     ],
   }),
   usePrimaryEnvironmentId: () => "local",
@@ -125,11 +160,50 @@ vi.mock("../state/filesystem", async (original) => ({
 }));
 vi.mock("../state/query", async (original) => ({
   ...(await original<typeof import("../state/query")>()),
-  useEnvironmentQuery: () => ({ data: scopes.sourceControl, isLoading: false }),
+  useEnvironmentQuery: (atom: unknown) => {
+    const remoteBrowse = (partialPath: string) =>
+      filesystemEnvironment.browse({
+        environmentId: EnvironmentId.make("remote"),
+        input: { partialPath },
+      });
+    const data =
+      scopes.hasRemote && atom === remoteBrowse("/remote/")
+        ? { parentPath: "/remote", entries: [{ name: "app", fullPath: "/remote/app" }] }
+        : scopes.hasRemote && atom === remoteBrowse("/remote/app/")
+          ? { parentPath: "/remote/app", entries: [] }
+          : scopes.sourceControl;
+    return { data, isLoading: false, isPending: false };
+  },
 }));
 vi.mock("./settings/useAvailableSettingsSearchItems", () => ({
   useAvailableSettingsSearchItems: () => [],
 }));
+
+it("browses and updates the project on the thread's remote machine", async () => {
+  setup();
+  scopes.hasRemote = true;
+  const thread = scopeThreadRef(EnvironmentId.make("remote"), ThreadId.make("thread-to-repair"));
+  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+  await act(() => openThreadWorkspaceDialog(thread, "project-directory"));
+  const input = page.getByRole("combobox");
+  await expect.element(input).toHaveValue("/remote/");
+  await expect.element(page.getByRole("button", { name: /^Use folder/ })).toBeEnabled();
+  await page.getByText("app", { exact: true }).click();
+  await expect.element(input).toHaveValue("/remote/app/");
+  expect(scopes.browse).toHaveBeenCalledWith({
+    environmentId: thread.environmentId,
+    input: { partialPath: "/remote/app/" },
+  });
+  await userEvent.keyboard("{Enter}");
+  await expect.element(input).not.toBeInTheDocument();
+  expect(scopes.moveWorkspace).toHaveBeenCalledExactlyOnceWith({
+    environmentId: thread.environmentId,
+    input: {
+      threadId: thread.threadId,
+      target: { type: "project-directory", path: "/remote/app" },
+    },
+  });
+});
 
 // The real palette and Base UI input must agree that confirming composition is typing.
 describe.each(["repository", "folder", "destination"] as const)("add-project %s", (step) => {

@@ -1,6 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
 import { Link } from "@tanstack/react-router";
 import { providerClients } from "@cadro/client-runtime/provider-clients";
+import { settlePromise } from "@cadro/client-runtime/state/runtime";
+import { refreshUsageLimits } from "@cadro/client-runtime/state/usage";
 import { ProviderDriverKind } from "@cadro/contracts";
 import {
   collectLimitAccounts,
@@ -19,16 +21,19 @@ import {
 import * as Schema from "effect/Schema";
 import { useGT, useMessages } from "gt-react";
 import { AlertTriangleIcon, ArrowUpRightIcon, ExternalLinkIcon, PinIcon } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
+import { useAtomCommand } from "../../state/use-atom-command";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";
 import { ensureLocalApi } from "../../localApi";
 import { environmentPresentations } from "../../state/presentation";
+import { serverEnvironment } from "../../state/server";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { RefreshIcon } from "../ui/refresh-icon";
 import { barColor, usePaceMark } from "../usage/UsageLimits";
 import { readUsagePagePreferences, saveUsagePagePreferences } from "../usage/usagePagePreferences";
 import { PROVIDER_ORDER, PROVIDER_PRESENTATION } from "../usage/usageProviders";
@@ -147,12 +152,23 @@ export function RailUsageButton() {
   const gt = useGT();
   const m = useMessages();
   const [open, setOpen] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const refreshingRef = useRef(false);
   const [pinnedDriver, setPinnedDriver] = useLocalStorage(
     PINNED_USAGE_DRIVER_KEY,
     null,
     PinnedUsageDriverSchema,
   );
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
+  const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
+    reportFailure: false,
+  });
+  const refreshableEnvironmentIds = Array.from(presentations).flatMap(
+    ([environmentId, presentation]) =>
+      presentation.connection.phase === "connected" && presentation.serverConfig !== null
+        ? [environmentId]
+        : [],
+  );
   const minute = useNowMinute();
   const now = Date.parse(`${minute}:00Z`);
   const pools = collectLimitPools(collectLimitAccounts(presentations), now);
@@ -190,6 +206,22 @@ export function RailUsageButton() {
   const handleOpenUsagePage = () => {
     saveUsagePagePreferences({ ...readUsagePagePreferences(), metric: "limits" });
     setOpen(false);
+  };
+
+  const handleRefresh = () => {
+    if (refreshingRef.current || refreshableEnvironmentIds.length === 0) return;
+    refreshingRef.current = true;
+    setIsRefreshing(true);
+    void settlePromise(() =>
+      Promise.all(
+        refreshableEnvironmentIds.map((environmentId) =>
+          refreshUsageLimits(environmentId, () => refreshProviders({ environmentId, input: {} })),
+        ),
+      ),
+    ).finally(() => {
+      refreshingRef.current = false;
+      setIsRefreshing(false);
+    });
   };
 
   return (
@@ -351,15 +383,27 @@ export function RailUsageButton() {
             </div>
           ) : null}
         </div>
-        <div className="mt-1 border-t border-border/60 pt-1">
+        <div className="mt-1 flex items-center gap-1 border-t border-border/60 pt-1">
           <Link
             to="/usage"
             onClick={handleOpenUsagePage}
-            className="flex items-center justify-between rounded-md px-1.5 py-1.5 text-sm text-foreground hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            className="flex min-w-0 flex-1 items-center justify-between rounded-md px-1.5 py-1.5 text-sm text-foreground hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
-            <span>{gt("Manage usage")}</span>
-            <ArrowUpRightIcon aria-hidden className="size-3.5 text-muted-foreground" />
+            <span className="truncate">{gt("Manage usage")}</span>
+            <ArrowUpRightIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
           </Link>
+          <Button
+            type="button"
+            size="icon-sm"
+            variant="ghost"
+            aria-label={gt("Refresh limits")}
+            aria-busy={isRefreshing}
+            title={gt("Refresh limits")}
+            disabled={isRefreshing || refreshableEnvironmentIds.length === 0}
+            onClick={handleRefresh}
+          >
+            <RefreshIcon size="sm" refreshing={isRefreshing} />
+          </Button>
         </div>
       </PopoverPopup>
     </Popover>

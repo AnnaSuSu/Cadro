@@ -72,6 +72,7 @@ function session(client: WsRpcProtocolClient): RpcSession.RpcSession {
 
 const makePersistenceHarness = Effect.fn("test.makeShellPersistenceHarness")(function* (
   saveShell: Persistence.EnvironmentCacheStore["Service"]["saveShell"],
+  cachedShell?: Persistence.CachedShellSnapshot,
 ) {
   const events = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
   const client = {
@@ -87,7 +88,7 @@ const makePersistenceHarness = Effect.fn("test.makeShellPersistenceHarness")(fun
     retryNow: Effect.void,
   });
   const cache = Persistence.EnvironmentCacheStore.of({
-    loadShell: () => Effect.succeedNone,
+    loadShell: () => Effect.succeed(Option.fromUndefinedOr(cachedShell)),
     saveShell,
     loadThread: () => Effect.succeedNone,
     saveThread: () => Effect.void,
@@ -123,7 +124,12 @@ const makePersistenceHarness = Effect.fn("test.makeShellPersistenceHarness")(fun
       Effect.map(Option.getOrThrow),
     );
   });
-  yield* send({ kind: "snapshot", snapshot: LIVE_SHELL_SNAPSHOT }, () => true);
+  yield* send(
+    cachedShell === undefined
+      ? { kind: "snapshot", snapshot: LIVE_SHELL_SNAPSHOT }
+      : { kind: "synchronized" },
+    () => true,
+  );
   return { state, send };
 });
 
@@ -376,6 +382,26 @@ describe("environment shell synchronization", () => {
         [4, v2Project.title],
         [4, "Changed at same sequence"],
       ]);
+    }),
+  );
+
+  it.effect("skips rewriting cached shell rows after an unchanged resume", () =>
+    Effect.gen(function* () {
+      const saves = yield* Ref.make(0);
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const h = yield* makePersistenceHarness(
+            () => Ref.update(saves, (count) => count + 1),
+            LIVE_SHELL_SNAPSHOT,
+          );
+          yield* h.send(
+            { kind: "thread.updated", sequence: 2, location: "active", thread: v2ThreadShell },
+            (snapshot) => snapshot.snapshotSequence === 2,
+          );
+          yield* TestClock.adjust("500 millis");
+        }),
+      );
+      expect(yield* Ref.get(saves)).toBe(0);
     }),
   );
 
@@ -1172,6 +1198,11 @@ describe("environment shell cold start", () => {
     environment: { serverVersion: "1.0.0" },
   };
   const FAMILY_FLAGS = { omitIdleSubagents: true, omitOlderSettled: true };
+  const SHELL_WIRE_FLAGS = {
+    compactShell: true,
+    compactIds: true,
+    acceptShellDeltas: true,
+  };
 
   const makeColdStart = Effect.fn("test.makeColdStartShell")(function* (
     origin: Persistence.ShellCacheOrigin | undefined,
@@ -1181,6 +1212,9 @@ describe("environment shell cold start", () => {
     early?: {
       readonly serverResumes: boolean;
       readonly holdLoads?: boolean | "uninterruptible";
+      readonly emptyCache?: boolean;
+      readonly cachedSequence?: number;
+      readonly snapshotSequence?: number;
     },
   ) {
     yield* TestClock.setTime(NOW);
@@ -1232,11 +1266,13 @@ describe("environment shell cold start", () => {
     } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
     const cache = Persistence.EnvironmentCacheStore.of({
       loadShell: () =>
-        Effect.succeedSome({
-          ...v2ShellSnapshot,
-          snapshotSequence: CACHED_SEQUENCE,
-          ...(origin === undefined ? {} : { origin }),
-        }),
+        early?.emptyCache === true
+          ? Effect.succeedNone
+          : Effect.succeedSome({
+              ...v2ShellSnapshot,
+              snapshotSequence: early?.cachedSequence ?? CACHED_SEQUENCE,
+              ...(origin === undefined ? {} : { origin }),
+            }),
       saveShell: (_environmentId, snapshot, origin?: Persistence.ShellCacheOrigin) =>
         Queue.offer(saved, { snapshot, origin }).pipe(Effect.asVoid),
       loadThread: () => Effect.succeedNone,
@@ -1261,7 +1297,7 @@ describe("environment shell cold start", () => {
                 ? { resumable: true }
                 : {
                     ...v2ShellSnapshot,
-                    snapshotSequence: HTTP_SEQUENCE + count - 1,
+                    snapshotSequence: early?.snapshotSequence ?? HTTP_SEQUENCE + count - 1,
                     projectIdentities: `identities-${count}`,
                   },
             ),
@@ -1526,7 +1562,7 @@ describe("environment shell cold start", () => {
     }),
   );
 
-  it.effect("resumes held rows on the socket when the HTTP answer does not come", () =>
+  it.effect("resumes held rows as soon as the socket is ready while HTTP is pending", () =>
     Effect.gen(function* () {
       const h = yield* makeColdStart(
         { ...RECENT_ORIGIN, ...FAMILY_FLAGS },
@@ -1536,11 +1572,6 @@ describe("environment shell cold start", () => {
       const claimed = yield* Deferred.make<void>();
       yield* h.connect(FAMILY_CONFIG, claimed);
       yield* Deferred.await(claimed);
-      // Lets the subscription run on from its config read to its wait for the load.
-      yield* TestClock.adjust("1 millis");
-      expect(yield* Queue.size(h.subscriptions)).toBe(0);
-
-      yield* TestClock.adjust("3 seconds");
       const first = yield* Queue.take(h.subscriptions);
       expect(first.input).toMatchObject({
         afterSequence: CACHED_SEQUENCE,
@@ -1559,6 +1590,41 @@ describe("environment shell cold start", () => {
       yield* h.releaseLoads;
       yield* TestClock.adjust("1 millis");
       expect(yield* Ref.get(h.httpLoads)).toBe(0);
+      expect(yield* SubscriptionRef.get(h.shellState)).toMatchObject({
+        status: "live",
+        snapshot: Option.some({ snapshotSequence: HTTP_SEQUENCE + 1 }),
+      });
+    }),
+  );
+
+  it.effect("takes a socket snapshot when the early HTTP load stalls without a usable cursor", () =>
+    Effect.gen(function* () {
+      const h = yield* makeColdStart(undefined, {
+        serverResumes: false,
+        holdLoads: true,
+        emptyCache: true,
+      });
+      yield* Queue.take(h.loadOptions);
+      const claimed = yield* Deferred.make<void>();
+      yield* h.connect(FAMILY_CONFIG, claimed);
+      yield* Deferred.await(claimed);
+      yield* TestClock.adjust("30 millis");
+      const first = yield* Queue.take(h.subscriptions);
+      expect(first.input).toEqual({
+        ...FAMILY_FLAGS,
+        ...SHELL_WIRE_FLAGS,
+        requestCompletionMarker: true,
+      });
+      yield* Queue.offerAll(first.events, [
+        { kind: "snapshot", snapshot: { ...v2ShellSnapshot, snapshotSequence: HTTP_SEQUENCE + 1 } },
+        { kind: "synchronized" },
+      ]);
+      yield* h.liveAt(HTTP_SEQUENCE + 1);
+
+      yield* h.releaseLoads;
+      yield* TestClock.adjust("1 millis");
+      expect(yield* Ref.get(h.httpLoads)).toBe(0);
+      expect(yield* Queue.size(h.loadOptions)).toBe(0);
       expect(yield* SubscriptionRef.get(h.shellState)).toMatchObject({
         status: "live",
         snapshot: Option.some({ snapshotSequence: HTTP_SEQUENCE + 1 }),
@@ -1685,5 +1751,336 @@ describe("environment shell cold start", () => {
       yield* Queue.offer(warmReload.events, { kind: "synchronized" });
       yield* h.liveAt(HTTP_SEQUENCE + 1);
     }),
+  );
+
+  it.effect(
+    "buffers opening-session snapshots until initialConfig validates environmentId and discards mismatches",
+    () =>
+      Effect.gen(function* () {
+        const makeOpeningHarness = Effect.fn("test.makeOpeningHarness")(function* (
+          initialConfig: RpcSession.RpcSession["initialConfig"],
+        ) {
+          const subscriptions = yield* Queue.unbounded<{
+            readonly input: unknown;
+            readonly events: Queue.Queue<OrchestrationV2ShellStreamItem>;
+          }>();
+          const saved = yield* Queue.unbounded<OrchestrationV2ShellSnapshot>();
+          const client = {
+            [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input: unknown) =>
+              Stream.unwrap(
+                Effect.gen(function* () {
+                  const events = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+                  yield* Queue.offer(subscriptions, { input, events });
+                  return Stream.fromQueue(events);
+                }),
+              ),
+          } as unknown as WsRpcProtocolClient;
+          const openingSession = yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(
+            Option.some({
+              ...session(client),
+              initialConfig,
+            }),
+          );
+          const prepared = yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(
+            Option.some({
+              ...PREPARED,
+              descriptor: FAMILY_DESCRIPTOR,
+            }),
+          );
+          const supervisorState = yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE);
+          const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+            target: TARGET,
+            state: supervisorState,
+            session: yield* SubscriptionRef.make(Option.none<RpcSession.RpcSession>()),
+            openingSession,
+            prepared,
+            connect: Effect.void,
+            disconnect: Effect.void,
+            retryNow: Effect.void,
+          } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+          const cache = Persistence.EnvironmentCacheStore.of({
+            loadShell: () => Effect.succeedNone,
+            saveShell: (_environmentId, snapshot) =>
+              Queue.offer(saved, snapshot).pipe(Effect.asVoid),
+            loadThread: () => Effect.succeedNone,
+            saveThread: () => Effect.void,
+            removeThread: () => Effect.void,
+            loadServerConfig: () => Effect.succeedNone,
+            saveServerConfig: () => Effect.void,
+            loadVcsRefs: () => Effect.succeedNone,
+            saveVcsRefs: () => Effect.void,
+            removeVcsRefs: () => Effect.void,
+            clearVcsRefs: () => Effect.void,
+            clear: () => Effect.void,
+          });
+          const snapshotLoader = ShellSnapshotLoader.ShellSnapshotLoader.of({
+            load: () => Effect.succeedNone,
+          });
+          const shellState = yield* makeEnvironmentShellState().pipe(
+            Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+            Effect.provideService(Persistence.EnvironmentCacheStore, cache),
+            Effect.provideService(ShellSnapshotLoader.ShellSnapshotLoader, snapshotLoader),
+          );
+          return {
+            subscriptions,
+            saved,
+            shellState,
+            openingSession,
+            supervisorState,
+            client,
+          };
+        });
+
+        // 1. Wrong environmentId on opening session must not publish or cache rows.
+        const wrongConfig = yield* Deferred.make<never>();
+        const wrong = yield* makeOpeningHarness(Deferred.await(wrongConfig) as never);
+        const wrongSub = yield* Queue.take(wrong.subscriptions);
+        expect(wrongSub.input).toEqual({
+          ...FAMILY_FLAGS,
+          ...SHELL_WIRE_FLAGS,
+          requestCompletionMarker: true,
+        });
+        yield* Queue.offerAll(wrongSub.events, [
+          { kind: "snapshot", snapshot: { ...v2ShellSnapshot, snapshotSequence: 99 } },
+          { kind: "synchronized" },
+        ]);
+        yield* TestClock.adjust("1 millis");
+        expect((yield* SubscriptionRef.get(wrong.shellState)).snapshot).toEqual(Option.none());
+        yield* Deferred.succeed(wrongConfig, {
+          ...FAMILY_CONFIG,
+          environment: {
+            ...FAMILY_CONFIG.environment,
+            environmentId: EnvironmentId.make("environment-other"),
+          },
+        } as never);
+        yield* TestClock.adjust("500 millis");
+        expect((yield* SubscriptionRef.get(wrong.shellState)).snapshot).toEqual(Option.none());
+        expect(yield* Queue.size(wrong.saved)).toBe(0);
+
+        // 2. Descriptor/config mismatch resolved after registration discards stale items and reloads.
+        const lateMismatchConfig = yield* Deferred.make<never>();
+        const lateMismatch = yield* makeOpeningHarness(Deferred.await(lateMismatchConfig) as never);
+        const firstSub = yield* Queue.take(lateMismatch.subscriptions);
+        expect(firstSub.input).toEqual({
+          ...FAMILY_FLAGS,
+          ...SHELL_WIRE_FLAGS,
+          requestCompletionMarker: true,
+        });
+        yield* Queue.offerAll(firstSub.events, [
+          { kind: "snapshot", snapshot: { ...v2ShellSnapshot, snapshotSequence: 55 } },
+          { kind: "synchronized" },
+        ]);
+        yield* TestClock.adjust("1 millis");
+        expect((yield* SubscriptionRef.get(lateMismatch.shellState)).snapshot).toEqual(
+          Option.none(),
+        );
+        yield* Deferred.succeed(lateMismatchConfig, {
+          ...FAMILY_CONFIG,
+          environment: {
+            ...FAMILY_CONFIG.environment,
+            environmentId: TARGET.environmentId,
+          },
+          shellThreadFamilies: false,
+          shellOlderSettled: false,
+        } as never);
+        const reloadedSub = yield* Queue.take(lateMismatch.subscriptions);
+        expect(reloadedSub.input).toEqual({ ...SHELL_WIRE_FLAGS, requestCompletionMarker: true });
+        yield* Queue.offerAll(reloadedSub.events, [
+          { kind: "snapshot", snapshot: { ...v2ShellSnapshot, snapshotSequence: 56 } },
+          { kind: "synchronized" },
+        ]);
+        yield* SubscriptionRef.changes(lateMismatch.shellState).pipe(
+          Stream.filter(
+            (state) =>
+              state.status === "live" &&
+              Option.exists(state.snapshot, (snapshot) => snapshot.snapshotSequence === 56),
+          ),
+          Stream.runHead,
+        );
+
+        // 4. Cancelled opening session whose initialConfig never settles does not block replacement.
+        const cancelled = yield* makeOpeningHarness(Effect.never);
+        const cancelledSub = yield* Queue.take(cancelled.subscriptions);
+        yield* Queue.offerAll(cancelledSub.events, [
+          { kind: "snapshot", snapshot: { ...v2ShellSnapshot, snapshotSequence: 77 } },
+          { kind: "synchronized" },
+        ]);
+        yield* TestClock.adjust("1 millis");
+        expect((yield* SubscriptionRef.get(cancelled.shellState)).snapshot).toEqual(Option.none());
+        yield* SubscriptionRef.set(
+          cancelled.openingSession,
+          Option.some({
+            ...session(cancelled.client),
+            initialConfig: Effect.succeed({
+              ...FAMILY_CONFIG,
+              environment: {
+                ...FAMILY_CONFIG.environment,
+                environmentId: TARGET.environmentId,
+              },
+            } as never),
+          }),
+        );
+        const replacementSub = yield* Queue.take(cancelled.subscriptions);
+        yield* Queue.offerAll(replacementSub.events, [
+          { kind: "snapshot", snapshot: { ...v2ShellSnapshot, snapshotSequence: 78 } },
+          { kind: "synchronized" },
+        ]);
+        yield* SubscriptionRef.changes(cancelled.shellState).pipe(
+          Stream.filter(
+            (state) =>
+              state.status === "live" &&
+              Option.exists(state.snapshot, (snapshot) => snapshot.snapshotSequence === 78),
+          ),
+          Stream.runHead,
+        );
+        // Late `synchronizing` and `ready` state updates for the already-synchronized session
+        // must not demote `live` back to `synchronizing`.
+        yield* SubscriptionRef.set(cancelled.supervisorState, {
+          ...AVAILABLE_CONNECTION_STATE,
+          phase: "connecting" as const,
+          stage: "synchronizing" as const,
+        });
+        yield* TestClock.adjust("1 millis");
+        expect((yield* SubscriptionRef.get(cancelled.shellState)).status).toBe("live");
+        yield* SubscriptionRef.set(cancelled.supervisorState, {
+          ...AVAILABLE_CONNECTION_STATE,
+          phase: "connected" as const,
+        });
+        yield* TestClock.adjust("1 millis");
+        expect((yield* SubscriptionRef.get(cancelled.shellState)).status).toBe("live");
+      }),
+  );
+  it.effect(
+    "reloads a full HTTP snapshot after a missing active thread.patched while ignoring stale patches",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeColdStart(RECENT_ORIGIN);
+        const missingId = ThreadId.make("thread-missing");
+
+        const initial = yield* Queue.take(h.subscriptions);
+        expect(initial.input).toMatchObject({
+          afterSequence: CACHED_SEQUENCE,
+          ...SHELL_WIRE_FLAGS,
+        });
+        yield* Queue.offer(initial.events, { kind: "synchronized" });
+        yield* h.liveAt(CACHED_SEQUENCE);
+        expect(yield* Ref.get(h.httpLoads)).toBe(0);
+
+        // Stale patch for an absent thread must not trigger a reload; valid patches still apply.
+        yield* Queue.offerAll(initial.events, [
+          {
+            kind: "thread.patched",
+            sequence: CACHED_SEQUENCE,
+            location: "active",
+            threadId: missingId,
+            patch: { title: "Stale ghost" },
+          },
+          {
+            kind: "thread.patched",
+            sequence: CACHED_SEQUENCE + 1,
+            location: "active",
+            threadId: v2ThreadShell.id,
+            patch: { title: "Patched title" },
+          },
+        ]);
+        const patchedState = yield* h.liveAt(CACHED_SEQUENCE + 1);
+        expect(Option.getOrThrow(patchedState.snapshot).threads[0]?.title).toBe("Patched title");
+        expect(yield* Ref.get(h.httpLoads)).toBe(0);
+        expect(yield* Queue.size(h.subscriptions)).toBe(0);
+
+        // Live patch for an absent active thread stops cursor advancement and forces a full reload.
+        yield* Queue.offerAll(initial.events, [
+          {
+            kind: "thread.patched",
+            sequence: CACHED_SEQUENCE + 2,
+            location: "active",
+            threadId: missingId,
+            patch: { title: "Missing target" },
+          },
+          { kind: "cursor", sequence: CACHED_SEQUENCE + 3 },
+        ]);
+        const reloaded = yield* Queue.take(h.subscriptions);
+        expect(reloaded.input).toEqual({
+          afterSequence: HTTP_SEQUENCE,
+          knownProjectIdentities: "identities-1",
+          ...SHELL_WIRE_FLAGS,
+          requestCompletionMarker: true,
+        });
+        expect(yield* Ref.get(h.httpLoads)).toBe(1);
+        expect(yield* Queue.take(h.loadOptions)).toEqual({
+          omitIdleSubagents: false,
+          omitOlderSettled: false,
+        });
+        yield* Queue.offer(reloaded.events, { kind: "synchronized" });
+        const recovered = yield* h.liveAt(HTTP_SEQUENCE);
+        expect(recovered.generation).toBeGreaterThan(patchedState.generation);
+      }),
+  );
+
+  it.effect(
+    "invalidates a same-chunk missing thread.patched batch before a following synchronized throughSequence advances the cursor",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeColdStart(
+          { ...RECENT_ORIGIN, ...FAMILY_FLAGS },
+          {
+            serverResumes: true,
+            holdLoads: true,
+            cachedSequence: 10_000,
+            snapshotSequence: 12_000,
+          },
+        );
+        yield* Queue.take(h.loadOptions);
+        yield* h.connect(FAMILY_CONFIG);
+
+        const initial = yield* Queue.take(h.subscriptions);
+        expect(initial.input).toMatchObject({
+          afterSequence: 10_000,
+          httpSnapshotFallback: true,
+          ...SHELL_WIRE_FLAGS,
+        });
+        const missingId = ThreadId.make("thread-missing-in-replay");
+        // Same-chunk [validDelta, missingPatch, synchronized(throughSequence)] must reject the
+        // whole batch before synchronized can mark live or advance the cursor past 10_000.
+        yield* Queue.offerAll(initial.events, [
+          {
+            kind: "thread.updated",
+            sequence: 10_050,
+            location: "active",
+            thread: { ...v2ThreadShell, title: "Should not commit before missing patch" },
+          },
+          {
+            kind: "thread.patched",
+            sequence: 10_100,
+            location: "active",
+            threadId: missingId,
+            patch: { title: "Missing during replay" },
+          },
+          { kind: "synchronized", throughSequence: 10_900 },
+        ]);
+        expect(yield* Queue.take(h.loadOptions)).toEqual(FAMILY_FLAGS);
+
+        // Trailing items on the invalidated attempt must also be dropped while reload is pending.
+        yield* Queue.offer(initial.events, { kind: "synchronized", throughSequence: 11_500 });
+        yield* TestClock.adjust("1 millis");
+
+        const beforeReload = yield* SubscriptionRef.get(h.shellState);
+        expect(beforeReload.status).toBe("synchronizing");
+        expect(Option.getOrThrow(beforeReload.snapshot).snapshotSequence).toBe(10_000);
+        expect(Option.getOrThrow(beforeReload.snapshot).threads[0]?.title).toBe(
+          v2ThreadShell.title,
+        );
+
+        yield* h.releaseLoads;
+        const reloaded = yield* Queue.take(h.subscriptions);
+        expect(reloaded.input).toMatchObject({
+          afterSequence: 12_000,
+          ...SHELL_WIRE_FLAGS,
+          requestCompletionMarker: true,
+        });
+        expect(reloaded.input).not.toHaveProperty("httpSnapshotFallback");
+        yield* Queue.offer(reloaded.events, { kind: "synchronized" });
+        yield* h.liveAt(12_000);
+      }),
   );
 });

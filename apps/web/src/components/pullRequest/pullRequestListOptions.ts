@@ -1,4 +1,4 @@
-import type { PullRequestInvolvement, PullRequestListState } from "@cadro/contracts";
+import type { PullRequestListState } from "@cadro/contracts";
 import {
   CalendarArrowDownIcon,
   CalendarArrowUpIcon,
@@ -9,6 +9,7 @@ import {
   Maximize2Icon,
   Minimize2Icon,
   PenLineIcon,
+  UserCheckIcon,
   UserLockIcon,
 } from "lucide-react";
 import { msg } from "gt-react";
@@ -16,22 +17,27 @@ import { msg } from "gt-react";
 import type { MessageResolver } from "~/i18n/messages";
 
 import type { PullRequestFilterOption } from "./PullRequestListFilters";
-import type { PullRequestListSort } from "./pullRequestListPreferences";
+import type { PullRequestListInvolvement, PullRequestListSort } from "./pullRequestListPreferences";
 import { PullRequestGlyph } from "./pullRequestIcons";
 
 export const INVOLVEMENT_TABS = [
-  { value: "all", label: msg("All", { $context: "pull request filter" }), Icon: LayersIcon },
   {
-    value: "reviewing",
-    label: msg("Reviewing", { $context: "pull request filter" }),
-    Icon: EyeIcon,
+    value: "involved",
+    label: msg("Involved", { $context: "pull request filter" }),
+    Icon: UserCheckIcon,
   },
   {
     value: "authored",
     label: msg("Authored", { $context: "pull request filter" }),
     Icon: PenLineIcon,
   },
-] as const satisfies ReadonlyArray<PullRequestFilterOption<PullRequestInvolvement>>;
+  {
+    value: "reviewing",
+    label: msg("Reviewing", { $context: "pull request filter" }),
+    Icon: EyeIcon,
+  },
+  { value: "all", label: msg("All", { $context: "pull request filter" }), Icon: LayersIcon },
+] as const satisfies ReadonlyArray<PullRequestFilterOption<PullRequestListInvolvement>>;
 
 export const STATE_TABS = [
   { value: "all", label: msg("All", { $context: "pull request filter" }), Icon: LayersIcon },

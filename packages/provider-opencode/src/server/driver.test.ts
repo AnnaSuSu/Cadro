@@ -6,24 +6,17 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import {
-  DEFAULT_SERVER_SETTINGS,
-  ProviderInstanceId,
-  ProviderSessionId,
-  ThreadId,
-} from "@cadro/contracts";
+import { ProviderInstanceId, ProviderSessionId, ThreadId } from "@cadro/contracts";
 import type { OpenCodeSettings } from "../settings.ts";
 import * as HostProcess from "@cadro/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Duration from "effect/Duration";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as References from "effect/References";
-import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -97,6 +90,27 @@ const create = (config: Partial<OpenCodeSettings>, http: HttpClient.HttpClient, 
     config: { ...OpenCodeDriver.defaultConfig(), ...config },
   }).pipe(Effect.provideService(HttpClient.HttpClient, http));
 
+// The manual refresh resolves the executable asynchronously. Advance the catalog settle
+// timer only once the HTTP read starts, or return directly if version discovery fails.
+const withCatalogClock = (http: HttpClient.HttpClient) => {
+  let started: Deferred.Deferred<void> | undefined;
+  return {
+    http: HttpClient.tapRequest(http, (request) =>
+      started && request.url.endsWith("/api/model")
+        ? Deferred.succeed(started, undefined)
+        : Effect.void,
+    ),
+    refresh: <A>(refresh: Effect.Effect<A>) =>
+      Effect.gen(function* () {
+        started = yield* Deferred.make<void>();
+        const fiber = yield* Effect.forkChild(refresh);
+        yield* Effect.raceFirst(Deferred.await(started), Fiber.await(fiber));
+        yield* TestClock.adjust("10 seconds");
+        return yield* Fiber.join(fiber);
+      }),
+  };
+};
+
 const noHttp = HttpClient.make(() => Effect.die("A local binary must not be probed over HTTP"));
 
 const openCode2Project = "/work/project-with-config";
@@ -159,18 +173,12 @@ const makeOpenCode2ProjectInstance = (
         ),
       );
     });
+    const clock = withCatalogClock(server);
     const instance = yield* create(
       { serverUrl: "http://127.0.0.1:4096", serverPassword: "secret" },
-      server,
+      clock.http,
     );
-    const ready = yield* instance.snapshot.streamChanges.pipe(
-      Stream.filter((snapshot) => snapshot.status === "ready"),
-      Stream.take(1),
-      Stream.runCollect,
-      Effect.forkChild,
-    );
-    yield* TestClock.adjust("5 seconds");
-    yield* Fiber.join(ready);
+    yield* clock.refresh(instance.snapshot.refresh);
     // Catalog reads repeat until two agree, so let them settle on the test clock.
     return (cwd: string) =>
       Effect.gen(function* () {
@@ -183,7 +191,6 @@ const makeOpenCode2ProjectInstance = (
 // A managed OpenCode 2 whose config can change while no server runs. Each start gets its own
 // port, and stopping a server ends its event streams.
 const makeIdlingOpenCode2Instance = Effect.gen(function* () {
-  const subscribed = yield* Deferred.make<void>();
   const catalogs = { machine: [openCode2Model("opencode", "big-pickle", "Big Pickle")] };
   const servers: Array<{
     running: boolean;
@@ -199,14 +206,12 @@ const makeIdlingOpenCode2Instance = Effect.gen(function* () {
       case "/api/info":
         return json(JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body));
       case "/api/event":
-        return Deferred.succeed(subscribed, undefined).pipe(
-          Effect.as(
-            HttpClientResponse.fromWeb(
-              request,
-              new Response(new ReadableStream({ start: (stream) => server.streams.add(stream) }), {
-                headers: { "content-type": "text/event-stream" },
-              }),
-            ),
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(new ReadableStream({ start: (stream) => server.streams.add(stream) }), {
+              headers: { "content-type": "text/event-stream" },
+            }),
           ),
         );
       case "/api/model":
@@ -247,22 +252,15 @@ const makeIdlingOpenCode2Instance = Effect.gen(function* () {
         };
       }),
   };
-  const instance = yield* create({}, http).pipe(
+  const clock = withCatalogClock(http);
+  const instance = yield* create({}, clock.http).pipe(
     Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
   );
-  const ready = yield* instance.snapshot.streamChanges.pipe(
-    Stream.filter((snapshot) => snapshot.status === "ready"),
-    Stream.take(1),
-    Stream.runCollect,
-    Effect.forkChild,
-  );
-  // The catalog's settle delay starts only after its first HTTP read; the first event
-  // subscription is a request that follows that read.
-  yield* Deferred.await(subscribed);
-  yield* TestClock.adjust("5 seconds");
-  yield* Fiber.join(ready);
+  const refresh = clock.refresh(instance.snapshot.refresh);
+  yield* refresh;
   return {
     instance,
+    refresh,
     catalogs,
     servers,
     // Text generation borrows a server without reading the catalog. The fake has no session
@@ -708,10 +706,9 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
   );
 
   it.effect.each(["probe", "error", "empty"] as const)(
-    "recovers discovery without a manual refresh after %s",
+    "waits for a manual refresh to retry discovery after %s",
     (initialCatalog) =>
       Effect.gen(function* () {
-        const releaseCatalog = yield* Deferred.make<void>();
         const discoveryLogs: Array<Record<string, unknown>> = [];
         const logger = Logger.make(({ message, fiber }) => {
           if (Array.isArray(message) && message.includes("OpenCode discovery failed")) {
@@ -757,7 +754,6 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         const server = HttpClient.make((request) =>
           Effect.gen(function* () {
             if (initialCatalog === "probe" && !catalogAvailable) {
-              yield* Deferred.await(releaseCatalog);
               return HttpClientResponse.fromWeb(
                 request,
                 new Response('{"_tag":"InternalServerError","message":"server starting"}', {
@@ -768,7 +764,6 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
             }
             if (new URL(request.url).pathname === "/api/model") {
               modelReads += 1;
-              yield* Deferred.await(releaseCatalog);
               if (!catalogAvailable) {
                 return HttpClientResponse.fromWeb(
                   request,
@@ -787,24 +782,15 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
             return yield* replay.execute(request);
           }),
         );
+        const clock = withCatalogClock(server);
         const instance = yield* create(
           { serverUrl: "http://127.0.0.1:4096", serverPassword: "secret" },
-          server,
-        ).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
-        const initial = yield* instance.snapshot.streamChanges.pipe(
-          Stream.filter(
-            (snapshot) =>
-              snapshot.installed &&
-              snapshot.status === (initialCatalog === "empty" ? "warning" : "error"),
-          ),
-          Stream.take(1),
-          Stream.runCollect,
-          Effect.forkChild,
+          clock.http,
         );
-        yield* Effect.yieldNow;
-        yield* Deferred.succeed(releaseCatalog, undefined);
-        yield* TestClock.adjust("5 seconds");
-        const [failed] = Array.from(yield* Fiber.join(initial));
+        const refresh = clock
+          .refresh(instance.snapshot.refresh)
+          .pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+        const failed = yield* refresh;
         assert.strictEqual(failed?.auth.status, "unknown");
         assert.deepStrictEqual(failed?.models, []);
         if (initialCatalog === "probe") assert.strictEqual(failed?.version, null);
@@ -817,15 +803,11 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         );
 
         catalogAvailable = true;
-        const recovered = yield* instance.snapshot.streamChanges.pipe(
-          Stream.filter((snapshot) => snapshot.status === "ready"),
-          Stream.take(1),
-          Stream.runCollect,
-          Effect.forkChild,
-        );
+        const readsBeforeRetry = modelReads;
         yield* TestClock.adjust("5 minutes");
-        assert.strictEqual((yield* instance.snapshot.getSnapshot).status, "ready");
-        const [ready] = Array.from(yield* Fiber.join(recovered));
+        assert.strictEqual(modelReads, readsBeforeRetry);
+        assert.strictEqual((yield* instance.snapshot.getSnapshot).status, failed.status);
+        const ready = yield* refresh;
         assert.strictEqual(ready?.auth.status, "authenticated");
         assert.deepStrictEqual(
           ready?.models.map((model) => model.slug),
@@ -903,22 +885,12 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
           ),
         );
       });
+      const clock = withCatalogClock(server);
       const instance = yield* create(
         { serverUrl: "http://127.0.0.1:4096", serverPassword: "secret" },
-        server,
+        clock.http,
       );
-      const settled = yield* instance.snapshot.streamChanges.pipe(
-        Stream.filter(
-          (snapshot) =>
-            snapshot.installed && (snapshot.status === "ready" || snapshot.status === "error"),
-        ),
-        Stream.take(1),
-        Stream.runCollect,
-        Effect.forkChild,
-      );
-      yield* Effect.yieldNow;
-      yield* TestClock.adjust("5 seconds");
-      const [snapshot] = Array.from(yield* Fiber.join(settled));
+      const snapshot = yield* clock.refresh(instance.snapshot.refresh);
       assert.deepStrictEqual(
         { status: snapshot?.status, message: snapshot?.message },
         { status: "ready", message: "OpenCode 2.0.18 lists 1 model." },
@@ -950,9 +922,9 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 
-  it.effect("lists models added to OpenCode's config while its managed server was stopped", () =>
+  it.effect("only re-reads models on manual refresh after the managed server restarts", () =>
     Effect.gen(function* () {
-      const { instance, catalogs, servers, borrowWithoutCatalogRead, idleOut } =
+      const { instance, refresh, catalogs, servers, borrowWithoutCatalogRead, idleOut } =
         yield* makeIdlingOpenCode2Instance;
       assert.deepStrictEqual(
         (yield* instance.snapshot.getSnapshot).models.map((model) => model.slug),
@@ -962,16 +934,11 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       yield* idleOut;
       assert.isFalse(servers[0]?.running);
       catalogs.machine = [...catalogs.machine, openCode2Model("uni", "medium-gpt", "Medium GPT")];
-      const relisted = yield* instance.snapshot.streamChanges.pipe(
-        Stream.filter((snapshot) => snapshot.models.length > 1),
-        Stream.take(1),
-        Stream.runCollect,
-        Effect.forkChild,
-      );
       yield* borrowWithoutCatalogRead;
       assert.strictEqual(servers.length, 2, "the borrow starts a fresh server");
 
-      const [snapshot] = Array.from(yield* Fiber.join(relisted));
+      assert.strictEqual((yield* instance.snapshot.getSnapshot).models.length, 1);
+      const snapshot = yield* refresh;
       assert.deepStrictEqual(snapshot?.models.map((model) => model.slug).toSorted(), [
         "opencode/big-pickle",
         "uni/medium-gpt",
@@ -997,29 +964,17 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
 
   it.effect("does not retry a rejected server password in the background", () =>
     Effect.gen(function* () {
-      const releaseResponse = yield* Deferred.make<void>();
       const requested: Array<string> = [];
       const server = replayOpenCodeServer(OPENCODE_2_RESPONSES, "secret", requested);
       const instance = yield* create(
         { serverUrl: "http://127.0.0.1:4096", serverPassword: "wrong" },
-        HttpClient.make((request) =>
-          Deferred.await(releaseResponse).pipe(Effect.andThen(server.execute(request))),
-        ),
+        server,
       );
-      // Wait for startup and its maintenance enrichment, both of which probe.
-      const rejected = yield* instance.snapshot.streamChanges.pipe(
-        Stream.filter(
-          (snapshot) => snapshot.status === "error" && snapshot.versionAdvisory !== undefined,
-        ),
-        Stream.take(1),
-        Stream.runCollect,
-        Effect.forkChild,
-      );
-      yield* Effect.yieldNow;
-      yield* Deferred.succeed(releaseResponse, undefined);
-      const [snapshot] = Array.from(yield* Fiber.join(rejected));
-      assert.strictEqual(snapshot?.version, null);
-      assert.strictEqual(snapshot?.auth.status, "unauthenticated");
+      assert.deepStrictEqual(requested, []);
+      const snapshot = yield* instance.snapshot.refresh;
+      assert.strictEqual(snapshot.version, null);
+      assert.strictEqual(snapshot.auth.status, "unauthenticated");
+      yield* TestClock.adjust("1 second");
       const readsAfterRejection = requested.length;
 
       yield* TestClock.adjust("15 minutes");
@@ -1084,13 +1039,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
           { serverUrl: "https://remote.example", serverPassword: "secret" },
           server,
         );
-        const [snapshot] = Array.from(
-          yield* instance.snapshot.streamChanges.pipe(
-            Stream.filter((snapshot) => snapshot.usageLimits !== undefined),
-            Stream.take(1),
-            Stream.runCollect,
-          ),
-        );
+        const snapshot = yield* instance.snapshot.refresh;
         assert.strictEqual(snapshot?.usageLimits?.unavailable?.reason, scenario.reason);
         if (scenario.reason === undefined) {
           assert.strictEqual(snapshot?.usageLimits?.windows[0]?.usedPercent, 75);
@@ -1104,21 +1053,16 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
 
   it.effect.each(
     [
-      { name: "recovers" },
-      { name: "skips without demand", demand: false },
-      { name: "respects a disabled interval", intervalOff: true },
+      { name: "recovers on manual refresh" },
       { name: "skips disabled instances", enabled: false },
       { name: "skips unsupported usage", unsupported: true },
     ].map((scenario) => ({
       enabled: true,
-      demand: true,
-      intervalOff: false,
       unsupported: false,
       ...scenario,
     })),
-  )("Go usage recovery $name without restarting a ready catalog", (scenario) =>
+  )("Go usage $name", (scenario) =>
     Effect.gen(function* () {
-      const usageStarted = yield* Deferred.make<void>();
       let usageReads = 0;
       let serverStarts = 0;
       let modelReads = 0;
@@ -1130,8 +1074,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
             return Effect.succeed(
               HttpClientResponse.fromWeb(request, new Response(null, { status: 403 })),
             );
-          if (usageReads === 1)
-            return Deferred.succeed(usageStarted, undefined).pipe(Effect.andThen(Effect.never));
+          if (usageReads === 1) return Effect.never;
           const window = { percent: 10, resetsAt: "2026-11-01T00:00:00.000Z" };
           return Effect.succeed(
             HttpClientResponse.fromWeb(
@@ -1189,6 +1132,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
             return { url, version, isRunning: Effect.succeed(true), exitCode: Effect.never };
           }),
       };
+      const clock = withCatalogClock(server);
       const instance = yield* OpenCodeDriver.create({
         instanceId: ProviderInstanceId.make("opencode-usage-recovery"),
         displayName: undefined,
@@ -1204,76 +1148,33 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         enabled: scenario.enabled,
         config: OpenCodeDriver.defaultConfig(),
       }).pipe(
-        Effect.provide(
-          TestProviderHost.layer({
-            runBackgroundWork: scenario.demand,
-            settings: scenario.intervalOff
-              ? {
-                  ...DEFAULT_SERVER_SETTINGS,
-                  backgroundActivity: {
-                    ...DEFAULT_SERVER_SETTINGS.backgroundActivity,
-                    profile: "custom",
-                    overrides: { providerHealthRefreshInterval: Duration.zero },
-                  },
-                }
-              : DEFAULT_SERVER_SETTINGS,
-          }),
-        ),
-        Effect.provideService(HttpClient.HttpClient, server),
+        Effect.provide(TestProviderHost.layer()),
+        Effect.provideService(HttpClient.HttpClient, clock.http),
         Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
       );
-      const initial = scenario.enabled
-        ? yield* instance.snapshot.streamChanges.pipe(
-            Stream.filter((snapshot) => snapshot.usageLimits !== undefined),
-            Stream.take(1),
-            Stream.runCollect,
-            Effect.forkChild,
-          )
-        : undefined;
-      if (scenario.enabled && !scenario.unsupported) yield* Deferred.await(usageStarted);
-      yield* TestClock.adjust("5 seconds");
-      const failed = initial
-        ? Array.from(yield* Fiber.join(initial))[0]
-        : yield* instance.snapshot.getSnapshot;
       if (scenario.enabled) {
-        assert.strictEqual(failed?.status, "ready");
-        assert.strictEqual(failed?.auth.status, "authenticated");
+        const failed = yield* clock.refresh(instance.snapshot.refresh);
+        assert.strictEqual(failed.status, "ready");
+        assert.strictEqual(failed.auth.status, "authenticated");
+        assert.strictEqual(
+          failed.usageLimits?.unavailable?.reason,
+          scenario.unsupported ? "unsupported" : "probeFailed",
+        );
       }
-      const initialReason =
-        scenario.enabled && !scenario.unsupported ? "probeFailed" : "unsupported";
-      assert.strictEqual(failed?.usageLimits?.unavailable?.reason, initialReason);
       const catalogReads = modelReads;
       const starts = serverStarts;
 
-      const shouldRecover =
-        scenario.enabled && scenario.demand && !scenario.intervalOff && !scenario.unsupported;
-      const recovery = shouldRecover
-        ? yield* instance.snapshot.streamChanges.pipe(
-            Stream.filter((snapshot) => snapshot.usageLimits?.windows.length === 3),
-            Stream.take(1),
-            Stream.runCollect,
-            Effect.forkChild,
-          )
-        : undefined;
-      yield* TestClock.adjust("5 minutes");
-      const recovered = yield* instance.snapshot.getSnapshot;
-      const expectedReads = !scenario.enabled ? 0 : shouldRecover ? 2 : 1;
-      assert.strictEqual(usageReads, expectedReads);
-      if (recovery) assert.deepStrictEqual(Array.from(yield* Fiber.join(recovery)), [recovered]);
-      assert.strictEqual(
-        recovered.usageLimits?.unavailable?.reason,
-        shouldRecover ? undefined : initialReason,
-      );
-      assert.deepStrictEqual(
-        recovered.usageLimits?.windows.map((window) => window.kind),
-        shouldRecover ? ["session", "weekly", "monthly"] : [],
-      );
+      yield* TestClock.adjust("20 minutes");
+      assert.strictEqual(usageReads, scenario.enabled ? 1 : 0);
       assert.strictEqual(modelReads, catalogReads);
       assert.strictEqual(serverStarts, starts);
-      yield* TestClock.adjust("15 minutes");
-      assert.strictEqual(usageReads, expectedReads);
-      assert.strictEqual(modelReads, catalogReads);
-      assert.strictEqual(serverStarts, starts);
+      if (scenario.enabled && !scenario.unsupported) {
+        const recovered = yield* clock.refresh(instance.snapshot.refresh);
+        assert.deepStrictEqual(
+          recovered.usageLimits?.windows.map((window) => window.kind),
+          ["session", "weekly", "monthly"],
+        );
+      }
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 
@@ -1338,15 +1239,10 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         Effect.provideService(HttpClient.HttpClient, server),
         Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
       );
-      const initial = yield* instance.snapshot.streamChanges.pipe(
-        Stream.filter((entry) => entry.usageLimits !== undefined),
-        Stream.take(1),
-        Stream.runCollect,
-        Effect.forkChild,
-      );
+      const initial = yield* instance.snapshot.refresh.pipe(Effect.forkChild);
       yield* Deferred.await(usageStarted);
       yield* TestClock.adjust("5 seconds");
-      const [snapshot] = Array.from(yield* Fiber.join(initial));
+      const snapshot = yield* Fiber.join(initial);
       assert.strictEqual(snapshot?.usageLimits?.unavailable, undefined);
       assert.deepStrictEqual(
         snapshot?.usageLimits?.windows.map((window) => window.kind),
@@ -1507,13 +1403,7 @@ it.layer(Layer.mergeAll(layer, Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, op
     it.effect("lists a project's own opencode.jsonc models in that project's snapshot", () =>
       Effect.gen(function* () {
         const instance = yield* create({}, noHttp);
-        const ready = yield* instance.snapshot.streamChanges.pipe(
-          Stream.filter((snapshot) => snapshot.status === "ready"),
-          Stream.take(1),
-          Stream.runCollect,
-          Effect.forkChild,
-        );
-        yield* Fiber.join(ready);
+        yield* instance.snapshot.refresh;
         const slugsOf = (snapshot: { readonly models: ReadonlyArray<{ readonly slug: string }> }) =>
           snapshot.models.map((model) => model.slug).toSorted();
 
@@ -1573,9 +1463,6 @@ it.layer(layerUpdate)("OpenCodeDriver updates", (it) => {
       Effect.gen(function* () {
         versionOutput.current = "1.18.18\n";
         const instance = yield* create({}, noHttp);
-        // Let the startup status check claim the refresh permit, then wait behind it so it
-        // cannot probe after the upgrade below.
-        yield* Effect.yieldNow;
         yield* instance.snapshot.refresh;
         serverStarts.length = 0;
         const openSession = instance.orchestrationAdapter

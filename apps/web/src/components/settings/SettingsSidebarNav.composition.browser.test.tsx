@@ -10,6 +10,8 @@ import { settingsNavGroups, SETTINGS_SECTION_LABELS } from "./settingsSearch";
 vi.mock("./useAvailableSettingsSearchItems", () => ({
   useAvailableSettingsSearchItems: () => [
     { id: "theme", title: "Theme", to: "/settings/appearance" },
+    { id: "mcp-gateway", title: "MCP gateway", to: "/settings/tools" },
+    { id: "mcp-gateway-beta", title: "MCP gateway", to: "/settings/labs" },
     { id: "voice-transcription-destination", title: "Transcribe with", to: "/settings/voice" },
   ],
   useHasSecretProvidersEnvironment: () => false,
@@ -149,6 +151,18 @@ it.each([1280, 390])("names each group by a heading outside it at %ipx wide", as
     expect(heading?.tagName, `the group starting at ${first} has no heading`).toBe("H3");
   }
   expect(page.getByRole("tree").query()).toBeNull();
+});
+
+it("opens the gateway control in Tools from settings search", async () => {
+  await using screen = await renderNav();
+  await page.getByRole("combobox", { name: "Search settings" }).fill("MCP gateway");
+  await page.getByRole("option", { name: /MCP gateway/ }).click();
+  await vi.waitFor(() =>
+    expect(screen.router?.state.location).toMatchObject({
+      pathname: "/settings/tools",
+      hash: "mcp-gateway",
+    }),
+  );
 });
 
 it("shows Voice in settings search results", async () => {

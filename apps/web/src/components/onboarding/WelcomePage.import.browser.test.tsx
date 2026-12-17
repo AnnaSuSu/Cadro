@@ -405,6 +405,20 @@ it("finishes setup without landing when the imported project never reaches the c
   );
 });
 
+it("lets a new installation check an agent without probing on mount", async () => {
+  using _now = setup();
+  appAtomRegistry.set(state.providers as Atom.Writable<ReadonlyArray<ServerProvider>>, [
+    { ...readyClaude, installed: false, status: "warning", auth: { status: "unknown" } },
+  ]);
+  await using _screen = await mountWelcome();
+  expect(state.refreshProviders).not.toHaveBeenCalled();
+  await click("Refresh");
+  expect(state.refreshProviders).toHaveBeenCalledExactlyOnceWith({
+    environmentId: primaryId,
+    input: { instanceId: readyClaude.instanceId },
+  });
+});
+
 it("waits for a ready agent to start, and Start without an agent still finishes setup", async () => {
   using _now = setup();
   appAtomRegistry.set(state.providers as Atom.Writable<ReadonlyArray<ServerProvider>>, []);
@@ -641,6 +655,7 @@ it("checks an agent again once its install command finishes in the setup termina
   ]);
   await using _screen = await mountWelcome();
   await vi.waitFor(() => button("Install"));
+  expect(state.refreshProviders).not.toHaveBeenCalled();
   await click("Install");
   await vi.waitFor(() => expect(state.writeTerminal).toHaveBeenCalledOnce());
   const { terminalId } = state.openTerminal.mock.calls[0]![0].input;

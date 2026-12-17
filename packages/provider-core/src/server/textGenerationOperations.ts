@@ -65,7 +65,15 @@ export const decodeJsonReply = <S extends Schema.Top>(
   text: string,
 ) => {
   const decodeOutput = Schema.decodeEffect(Schema.fromJsonString(request.outputSchema));
-  return decodeOutput(extractJsonObject(text)).pipe(
+  const decoded = decodeOutput(extractJsonObject(text));
+  const parsed =
+    request.operation === "generateTranscriptionPostProcessing"
+      ? // Cleanup prompts ask for plain cleaned text; runners without schema enforcement reply as plain text.
+        decoded.pipe(
+          Effect.catch(() => decodeOutput(JSON.stringify({ transcription: text.trim() }))),
+        )
+      : decoded;
+  return parsed.pipe(
     Effect.mapError(
       (cause) =>
         new TextGenerationError({

@@ -3,6 +3,7 @@ import type {
   OrchestrationV2PendingBackgroundTask,
   ThreadId,
 } from "@cadro/contracts";
+import type { SideThreadOpenIntent } from "@cadro/client-runtime/side-thread";
 import type { ThreadStructure } from "@cadro/client-runtime/state/shell";
 import { backgroundWorkHoldsCompletion } from "@cadro/shared/orchestrationV2PendingBackgroundWork";
 import { T, useGT } from "gt-react";
@@ -25,7 +26,11 @@ export function BackgroundWorkDetails(props: {
   readonly threadId: ThreadId;
   readonly tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
   readonly turnItems: ThreadStructure["turnItems"];
-  readonly onOpenThread: (threadId: ThreadId) => void;
+  readonly onOpenThread: (
+    threadId: ThreadId,
+    environmentId?: EnvironmentId,
+    intent?: SideThreadOpenIntent,
+  ) => void;
 }) {
   const gt = useGT();
   const kindLabel = (kind: string) => {
@@ -105,7 +110,7 @@ export function BackgroundWorkDetails(props: {
                       variant="outline"
                       onClick={() => {
                         setOpen(false);
-                        props.onOpenThread(childThreadId);
+                        props.onOpenThread(childThreadId, undefined, "primary");
                       }}
                     >
                       <T>Open subagent</T>

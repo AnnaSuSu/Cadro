@@ -75,6 +75,12 @@ it.effect.each(["openai", "xai"] as const)("sends only to %s using its own saved
       ...words.slice(0, 98),
     ]);
     expect(form.get(provider === "openai" ? "languages[]" : "language")).toBe("en");
+    if (provider === "openai") {
+      expect(form.getAll("languages[]")).toEqual(["en"]);
+      expect(form.get("prompt")).toContain("Software engineering dictation.");
+    } else {
+      expect(form.get("prompt")).toBeNull();
+    }
     expect([...form.keys()].at(-1)).toBe("file");
     const wav = new DataView(yield* Effect.promise(() => (form.get("file") as Blob).arrayBuffer()));
     expect(wav.getUint32(24, true)).toBe(16_000);
@@ -203,5 +209,35 @@ it.effect("removing a key while a catalog read is pending prevents the upload", 
     const exit = yield* Fiber.await(job);
     expect(uploads).toEqual([]);
     expect(exit._tag).toBe("Failure");
+  }),
+);
+
+it.effect("sends bilingual zh/en languages[] and coding prompt to OpenAI for auto and zh", () =>
+  Effect.gen(function* () {
+    const upstream = vi.fn<typeof fetch>(async () => Response.json({ text: "hello" }));
+    const service = yield* CloudSpeech.CloudSpeech.pipe(
+      Effect.provide(
+        CloudSpeech.layer.pipe(
+          Layer.provide(FetchHttpClient.layer),
+          Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
+          Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
+        ),
+      ),
+    );
+    yield* service.setKey("openai", Redacted.make("chosen"));
+    const pcm = new Uint8Array(new Float32Array([0, 0.5]).buffer);
+    for (const speechLanguage of ["auto", "zh"] as const) {
+      expect(
+        yield* service
+          .transcribe("openai", pcm, { ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS, speechLanguage })
+          .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream)),
+      ).toBe("hello");
+    }
+    expect(upstream).toHaveBeenCalledTimes(2);
+    for (const [, init] of upstream.mock.calls) {
+      const form = init?.body as FormData;
+      expect(form.getAll("languages[]")).toEqual(["zh", "en"]);
+      expect(form.get("prompt")).toContain("Simplified Chinese");
+    }
   }),
 );

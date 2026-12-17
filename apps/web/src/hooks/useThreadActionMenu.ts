@@ -2,6 +2,7 @@ import { thrownErrorMessage } from "@cadro/client-runtime/errors";
 import { scopeProjectRef } from "@cadro/client-runtime/environment";
 import { requestCustomSnooze } from "../components/CustomSnoozeDialog";
 import { openGuestShareDialog } from "../components/chat/guestShareDialogState";
+import { openThreadWorkspaceDialog, readCanMoveThreadWorkspace } from "../state/threadWorkspace";
 import {
   type AtomCommandResult,
   isAtomCommandInterrupted,
@@ -64,10 +65,11 @@ export function useThreadActionMenu(input: {
   readonly projectCwd: string | null;
   /** Omitted where no inline title editor is rendered; the rename item is then disabled. */
   readonly onStartRename?: (() => void) | undefined;
+  readonly onOpenInSplit?: ((threadRef: ScopedThreadRef) => void) | undefined;
   readonly onFind?: ((threadRef: ScopedThreadRef) => void) | undefined;
   readonly canShareWithGuest: boolean;
 }) {
-  const { threadRef, projectCwd, onStartRename, onFind, canShareWithGuest } = input;
+  const { threadRef, projectCwd, onStartRename, onFind, onOpenInSplit, canShareWithGuest } = input;
   const router = useRouter();
   const projects = useProjects();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
@@ -127,6 +129,7 @@ export function useThreadActionMenu(input: {
       canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
       canTriage: threadTriagePermitted(threadRef.environmentId),
       canFind: onFind !== undefined,
+      canOpenInSplit: onOpenInSplit !== undefined,
       canRename: onStartRename !== undefined,
       branch: thread.branch ?? null,
       projectFilter: null,
@@ -139,6 +142,10 @@ export function useThreadActionMenu(input: {
       supports,
       snoozePresets,
       canShareWithGuest,
+      canMoveWorkspace:
+        thread.archivedAt === null &&
+        thread.lineage.relationshipToParent !== "subagent" &&
+        readCanMoveThreadWorkspace(threadRef.environmentId),
       canTurnIntoProject: canTurnThreadIntoProject(threadRef),
     });
     const run = async (action: ThreadActionMenuId) => {
@@ -183,6 +190,9 @@ export function useThreadActionMenu(input: {
         }
       };
       switch (action) {
+        case "open-in-split":
+          onOpenInSplit?.(threadRef);
+          return;
         case "find":
           onFind?.(threadRef);
           return;
@@ -243,6 +253,11 @@ export function useThreadActionMenu(input: {
         }
         case "mark-unread":
           markThreadUnread(threadRef);
+          return;
+        case "move-workspace":
+          if (readCanMoveThreadWorkspace(threadRef.environmentId)) {
+            openThreadWorkspaceDialog(threadRef, "project");
+          }
           return;
         case "share-guest":
           openGuestShareDialog(threadRef);

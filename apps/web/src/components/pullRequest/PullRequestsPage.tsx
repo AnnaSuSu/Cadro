@@ -31,6 +31,8 @@ import { useEffect, useEffectEvent, useRef, useState, type ComponentProps } from
 
 import {
   collectPullRequestListFacets,
+  combineInvolvedPullRequestLists,
+  filterPullRequestsByInvolvement,
   narrowPullRequestsToFilters,
   mergePullRequestDiffStats,
   pullRequestDiffStatKey,
@@ -56,6 +58,7 @@ import {
 } from "./pullRequestList.logic";
 import {
   pullRequestListPreferences,
+  type PullRequestListInvolvement,
   type PullRequestListPreferencePatch,
   writePullRequestListPreferences,
 } from "./pullRequestListPreferences";
@@ -124,6 +127,7 @@ import {
   usePullRequestTurnRefreshes,
   useSharedPullRequestSummary,
   type EnvironmentQueryTarget,
+  type MergedPullRequestListView,
 } from "~/state/pullRequests";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { cn } from "~/lib/utils";
@@ -159,6 +163,7 @@ const MAX_PAGE_SIZE = 500;
 const EMPTY_VIEWERS: PullRequestListResult["viewers"] = {};
 const EMPTY_PARTITIONS: PullRequestPartitionsSnapshot = { authored: [], reviewing: [] };
 const NO_LIST_TARGETS: ReadonlyArray<EnvironmentQueryTarget<PullRequestListInput>> = [];
+const INVOLVED_SCOPES = ["authored", "reviewing"] as const;
 const EMPTY_PREVIEW_SESSIONS = {};
 const EMPTY_PREVIEW_DESKTOP_STATE = {};
 const EMPTY_TERMINAL_LABELS = new Map<string, string>();
@@ -192,10 +197,36 @@ function usePendingListEntries(
   );
 }
 
+function usePullRequestHostListPartitions(targets: {
+  authored: ReadonlyArray<EnvironmentQueryTarget<PullRequestListInput>>;
+  reviewing: ReadonlyArray<EnvironmentQueryTarget<PullRequestListInput>>;
+}) {
+  const authoredQuery = usePullRequestHostList(targets.authored);
+  const reviewingQuery = usePullRequestHostList(targets.reviewing);
+  const data = combineInvolvedPullRequestLists(authoredQuery.data, reviewingQuery.data);
+  const combined: MergedPullRequestListView = {
+    data,
+    observations: [...authoredQuery.observations, ...reviewingQuery.observations],
+    error: authoredQuery.error ?? reviewingQuery.error,
+    isPending: authoredQuery.isPending || reviewingQuery.isPending,
+    refresh: (override) =>
+      authoredQuery.refresh(override ?? [...targets.authored, ...targets.reviewing]),
+    retry: () => {
+      authoredQuery.retry();
+      reviewingQuery.retry();
+    },
+  };
+  return { authoredQuery, reviewingQuery, combined };
+}
+
 export function PullRequestsPage() {
   const gt = useGT();
   const resolve = useMessages();
   const search = useSearch({ from: "/_chat/pull-requests" });
+  const isInvolved = search.involvement === "involved";
+  const listInvolvements: ReadonlyArray<PullRequestInvolvement> = isInvolved
+    ? INVOLVED_SCOPES
+    : [search.involvement];
   const sort = search.sort ?? "ready";
   const statsPolicy: PullRequestStatsPolicy =
     sort === "ready" || sort === "largest" || sort === "smallest" ? "eager" : "visible";
@@ -364,7 +395,10 @@ export function PullRequestsPage() {
     });
   }
 
-  const listTargetsFor = (queries: typeof environmentQueries) =>
+  const listTargetsFor = (
+    queries: typeof environmentQueries,
+    involvement: PullRequestInvolvement,
+  ) =>
     queries.flatMap(({ environmentId, projectIds }) => {
       const cursors = sentCursors?.[environmentId];
       if (sentCursors !== null && cursors === undefined && !sentRegrown.includes(environmentId)) {
@@ -375,7 +409,7 @@ export function PullRequestsPage() {
           environmentId,
           input: {
             state: search.state,
-            involvement: search.involvement,
+            involvement,
             limit: pageSize,
             ...(scopedProjectId ? { projectId: scopedProjectId } : {}),
             ...(projectIds ? { projectIds } : {}),
@@ -387,20 +421,25 @@ export function PullRequestsPage() {
         },
       ];
     });
-  const listTargets = listTargetsFor(environmentQueries);
-  const listQuery = usePullRequestHostList(listTargets);
+  const listTargets = isInvolved
+    ? NO_LIST_TARGETS
+    : listTargetsFor(environmentQueries, search.involvement);
+  const hostListQuery = usePullRequestHostList(listTargets);
 
   /**
    * Kept as its own read rather than remembered from an earlier answer because an answer cannot
    * say which question it belongs to: mid-switch the text has already changed and the data has
    * not, and a search's answer would file itself under the workspace.
    */
-  const baselineTargetsFor = (queries: typeof environmentQueries) =>
+  const baselineTargetsFor = (
+    queries: typeof environmentQueries,
+    involvement: PullRequestInvolvement,
+  ) =>
     queries.map(({ environmentId, projectIds }) => ({
       environmentId,
       input: {
         state: search.state,
-        involvement: search.involvement,
+        involvement,
         limit: PAGE_SIZE,
         ...(scopedProjectId ? { projectId: scopedProjectId } : {}),
         ...(projectIds ? { projectIds } : {}),
@@ -408,27 +447,69 @@ export function PullRequestsPage() {
         ...(menuFiltered ? { filters: menuFilters } : {}),
       } satisfies PullRequestListInput,
     }));
-  const baselineTargets = baselineTargetsFor(environmentQueries);
-  const baselineQuery = usePullRequestHostList(baselineTargets);
+  const baselineTargets = isInvolved
+    ? NO_LIST_TARGETS
+    : baselineTargetsFor(environmentQueries, search.involvement);
+  const hostBaselineQuery = usePullRequestHostList(baselineTargets);
+  const partitionsWanted = isInvolved || (search.involvement === "all" && typedQuery.length === 0);
+  const partitionTargets = (() => {
+    if (isInvolved) {
+      return {
+        authored: listTargetsFor(environmentQueries, "authored"),
+        reviewing: listTargetsFor(environmentQueries, "reviewing"),
+      };
+    }
+    // The main list proves which repositories the host search indexes, so an empty
+    // partition does not trigger the expensive per-repository fallback.
+    if (!partitionsWanted || !hostBaselineQuery.data?.entries.length) {
+      return { authored: NO_LIST_TARGETS, reviewing: NO_LIST_TARGETS };
+    }
+    return {
+      authored: baselineTargetsFor(environmentQueries, "authored"),
+      reviewing: baselineTargetsFor(environmentQueries, "reviewing"),
+    };
+  })();
+  const { authoredQuery, reviewingQuery, combined } =
+    usePullRequestHostListPartitions(partitionTargets);
+  const listQuery = isInvolved ? combined : hostListQuery;
+  const separateInvolvedBaseline = isInvolved && (sentQuery.length > 0 || pageSize !== PAGE_SIZE);
+  const involvedBaselineTargets = {
+    authored: separateInvolvedBaseline
+      ? baselineTargetsFor(environmentQueries, "authored")
+      : NO_LIST_TARGETS,
+    reviewing: separateInvolvedBaseline
+      ? baselineTargetsFor(environmentQueries, "reviewing")
+      : NO_LIST_TARGETS,
+  };
+  const involvedBaseline = usePullRequestHostListPartitions(involvedBaselineTargets);
+  const baselineQuery = isInvolved
+    ? separateInvolvedBaseline
+      ? involvedBaseline.combined
+      : listQuery
+    : hostBaselineQuery;
   const observedHosts = rememberPullRequestHosts(
-    rememberPullRequestHosts(hostReads, baselineQuery.observations),
+    baselineQuery === listQuery
+      ? hostReads
+      : rememberPullRequestHosts(hostReads, baselineQuery.observations),
     listQuery.observations,
   );
   if (observedHosts !== hostReads) setHostReads(observedHosts);
   const baselineEmpty = pullRequestListAnsweredEmpty(baselineQuery);
   const facetTargets = (() => {
     if (!filtersOpen) return NO_LIST_TARGETS;
-    return environmentQueries.map(({ environmentId, projectIds }) => ({
-      environmentId,
-      input: {
-        state: "all",
-        involvement: search.involvement,
-        limit: PAGE_SIZE,
-        ...(scopedProjectId ? { projectId: scopedProjectId } : {}),
-        ...(projectIds ? { projectIds } : {}),
-        ...(search.host ? { host: search.host } : {}),
-      } satisfies PullRequestListInput,
-    }));
+    return listInvolvements.flatMap((involvement) =>
+      environmentQueries.map(({ environmentId, projectIds }) => ({
+        environmentId,
+        input: {
+          state: "all",
+          involvement,
+          limit: PAGE_SIZE,
+          ...(scopedProjectId ? { projectId: scopedProjectId } : {}),
+          ...(projectIds ? { projectIds } : {}),
+          ...(search.host ? { host: search.host } : {}),
+        } satisfies PullRequestListInput,
+      })),
+    );
   })();
   const facetQuery = usePullRequestHostList(facetTargets);
   const filterOptionScope = environmentQueries.map(({ environmentId, projectIds }) => ({
@@ -439,35 +520,6 @@ export function PullRequestsPage() {
       ...(search.host ? { host: search.host } : {}),
     },
   }));
-  const partitionsWanted = search.involvement === "all" && typedQuery.length === 0;
-  const partitionTargets = (() => {
-    // The main list goes first. Besides putting the visible rows on screen sooner, it proves
-    // which repositories the host search indexes, so an empty partition does not trigger the
-    // expensive per-repository fallback.
-    if (
-      !partitionsWanted ||
-      baselineQuery.data === null ||
-      baselineQuery.data.entries.length === 0
-    ) {
-      return { authored: NO_LIST_TARGETS, reviewing: NO_LIST_TARGETS };
-    }
-    const targetsFor = (involvement: PullRequestInvolvement) =>
-      environmentQueries.map(({ environmentId, projectIds }) => ({
-        environmentId,
-        input: {
-          state: search.state,
-          involvement,
-          limit: PAGE_SIZE,
-          ...(scopedProjectId ? { projectId: scopedProjectId } : {}),
-          ...(projectIds ? { projectIds } : {}),
-          ...(search.host ? { host: search.host } : {}),
-          ...(menuFiltered ? { filters: menuFilters } : {}),
-        } satisfies PullRequestListInput,
-      }));
-    return { authored: targetsFor("authored"), reviewing: targetsFor("reviewing") };
-  })();
-  const authoredQuery = usePullRequestHostList(partitionTargets.authored);
-  const reviewingQuery = usePullRequestHostList(partitionTargets.reviewing);
   const invalidate = useAtomCommand(pullRequestEnvironment.invalidate, { reportFailure: false });
   const [detailRefreshToken, setDetailRefreshToken] = useState(0);
   const [invalidating, setInvalidating] = useState(false);
@@ -528,13 +580,16 @@ export function PullRequestsPage() {
   if (environmentKey.length > 0 && snapshotEnvironmentKey !== environmentKey) {
     setSnapshotEnvironmentKey(environmentKey);
     if (loaded?.environmentKey !== environmentKey) {
-      const restored = restoredPullRequestList(baselineTargets);
-      const restoredPartition = (involvement: PullRequestInvolvement) =>
-        restoredPullRequestList(
-          baselineTargets.map((target) => ({ ...target, input: { ...target.input, involvement } })),
-        )?.entries;
-      const authored = partitionsWanted ? restoredPartition("authored") : undefined;
-      const reviewing = partitionsWanted ? restoredPartition("reviewing") : undefined;
+      const restoredAuthored = partitionsWanted
+        ? restoredPullRequestList(baselineTargetsFor(environmentQueries, "authored"))
+        : null;
+      const restoredReviewing = partitionsWanted
+        ? restoredPullRequestList(baselineTargetsFor(environmentQueries, "reviewing"))
+        : null;
+      const restored = isInvolved
+        ? combineInvolvedPullRequestLists(restoredAuthored, restoredReviewing)
+        : restoredPullRequestList(baselineTargets);
+      const hasPartitions = isInvolved || (restoredAuthored !== null && restoredReviewing !== null);
       setLoaded(
         restored === null
           ? null
@@ -544,24 +599,36 @@ export function PullRequestsPage() {
               query: "",
               source: null,
               data: restored,
-              ...(authored === undefined || reviewing === undefined
+              ...(!hasPartitions
                 ? {}
-                : { partitions: { authored, reviewing } }),
+                : {
+                    partitions: {
+                      authored: restoredAuthored?.entries ?? [],
+                      reviewing: restoredReviewing?.entries ?? [],
+                    },
+                  }),
             },
       );
     }
   }
   const settledList = listQuery.data !== null && !listQuery.isPending ? listQuery.data : null;
-  const answeredPartitions =
-    partitionsWanted && baselineEmpty
-      ? EMPTY_PARTITIONS
-      : partitionsWanted && authoredQuery.data !== null && reviewingQuery.data !== null
-        ? { authored: authoredQuery.data.entries, reviewing: reviewingQuery.data.entries }
-        : null;
   const heldPartitions =
     loaded !== null && loaded.environmentKey === environmentKey && loaded.scope === scopeKey
       ? loaded.partitions
       : undefined;
+  const answeredPartitions = (() => {
+    if (!partitionsWanted) return null;
+    const authored = authoredQuery.data?.entries;
+    const reviewing = reviewingQuery.data?.entries;
+    if (isInvolved && (authored !== undefined || reviewing !== undefined)) {
+      return {
+        authored: authored ?? heldPartitions?.authored ?? [],
+        reviewing: reviewing ?? heldPartitions?.reviewing ?? [],
+      };
+    }
+    if (baselineEmpty) return EMPTY_PARTITIONS;
+    return authored === undefined || reviewing === undefined ? null : { authored, reviewing };
+  })();
   const nextPartitions = answeredPartitions ?? heldPartitions;
   const loadedEntries =
     settledList === null
@@ -599,7 +666,10 @@ export function PullRequestsPage() {
       projectId: scopedProjectId,
       host: search.host,
     });
-    return entries.length === 0 ? null : { ...loaded.data, entries };
+    const carriedEntries = isInvolved
+      ? filterPullRequestsByInvolvement(entries, loaded.data.viewers, "involved")
+      : entries;
+    return carriedEntries.length === 0 ? null : { ...loaded.data, entries: carriedEntries };
   })();
   // A grown page is read by the list and nothing else: the baseline always asks for one page, so
   // a host with no cursor to continue from — where "more" means asking for a longer page — would
@@ -701,43 +771,55 @@ export function PullRequestsPage() {
   // its later page and strand the rows before it, so the whole loaded list is asked for again.
   if (sentCursors !== null && page.turn !== turnRefreshToken) setPage(collapsedPage());
 
-  const refreshList = (includeRelated = false, actedEnvironmentId?: EnvironmentId) => {
+  const refreshList = (actedEnvironmentId?: EnvironmentId, includePreferred = false) => {
+    const partitions = [...partitionTargets.authored, ...partitionTargets.reviewing];
     const related = (
-      includeRelated
+      isInvolved
         ? [
-            ...baselineTargets,
+            ...involvedBaselineTargets.authored,
+            ...involvedBaselineTargets.reviewing,
             ...facetTargets,
-            ...partitionTargets.authored,
-            ...partitionTargets.reviewing,
           ]
-        : []
+        : [...baselineTargets, ...facetTargets, ...partitions]
     ).filter(
       ({ environmentId }) =>
         actedEnvironmentId === undefined || environmentId === actedEnvironmentId,
     );
+    const preferred = includePreferred
+      ? listInvolvements.flatMap((involvement) => [
+          ...listTargetsFor(preferredEnvironmentQueries, involvement),
+          ...(!isInvolved || separateInvolvedBaseline
+            ? baselineTargetsFor(preferredEnvironmentQueries, involvement)
+            : NO_LIST_TARGETS),
+        ])
+      : NO_LIST_TARGETS;
     if (sentCursors === null) {
       listQuery.refresh([
-        ...listTargets.filter(
+        ...(isInvolved ? partitions : listTargets).filter(
           ({ environmentId }) =>
             actedEnvironmentId === undefined || environmentId === actedEnvironmentId,
         ),
         ...related,
+        ...preferred,
       ]);
       return;
     }
-    if (related.length > 0) listQuery.refresh(related);
+    if (related.length > 0 || preferred.length > 0) listQuery.refresh([...related, ...preferred]);
     setPage(collapsedPage());
   };
 
   useLiveRefresh(
     () => {
-      refreshList(true);
+      refreshList();
     },
     { enabled: pullRequestsSupported },
   );
 
-  const viewers = baselineQuery.data?.viewers ?? listData?.viewers ?? EMPTY_VIEWERS;
-  const listErrors = baselineQuery.data?.errors ?? listData?.errors ?? [];
+  const listMetadata = isInvolved
+    ? (listData ?? baselineQuery.data)
+    : (baselineQuery.data ?? listData);
+  const viewers = listMetadata?.viewers ?? EMPTY_VIEWERS;
+  const listErrors = listMetadata?.errors ?? [];
   const facets = collectPullRequestListFacets(
     [
       ...(facetQuery.data?.entries ?? []),
@@ -753,6 +835,16 @@ export function PullRequestsPage() {
     overlayInput,
     typedParsed.filters.checks === undefined ? baselineQuery.data?.entries : undefined,
   );
+  const baselineAuthored =
+    typedParsed.filters.checks === undefined
+      ? involvedBaseline.authoredQuery.data?.entries
+      : undefined;
+  const baselineReviewing =
+    typedParsed.filters.checks === undefined
+      ? involvedBaseline.reviewingQuery.data?.entries
+      : undefined;
+  const shownBaselineAuthored = usePendingListEntries(overlayInput, baselineAuthored);
+  const shownBaselineReviewing = usePendingListEntries(overlayInput, baselineReviewing);
   const shownAuthored = usePendingListEntries(
     overlayInput,
     partitionsWanted ? authoredQuery.data?.entries : undefined,
@@ -777,7 +869,7 @@ export function PullRequestsPage() {
       typedParsed.filters.checks === undefined && baselineQuery.data !== null
         ? shownBaseline
         : undefined,
-    providers: baselineQuery.data?.providers ?? listData?.providers ?? [],
+    providers: listMetadata?.providers ?? [],
     viewers,
     involvement: search.involvement,
     localFilters,
@@ -794,18 +886,25 @@ export function PullRequestsPage() {
           },
     authored: partitionsWanted && authoredQuery.data !== null ? shownAuthored : undefined,
     reviewing: partitionsWanted && reviewingQuery.data !== null ? shownReviewing : undefined,
+    baselinePartitions: {
+      ...(baselineAuthored === undefined ? {} : { authored: shownBaselineAuthored }),
+      ...(baselineReviewing === undefined ? {} : { reviewing: shownBaselineReviewing }),
+    },
     partitionsWanted,
   });
 
   const visibleStatsKeys = useRef({ key: filterKey, values: new Set<string>() });
   const [statsByRow, setStatsByRow] = useState<PullRequestDiffStats>(() => new Map());
+  // A panel without a host could be showing the same repository on another host.
   if (
     panelEnvironmentId !== null &&
+    renderedPullRequestSurface?.host !== undefined &&
     panelSummary?.additions !== undefined &&
     panelSummary.deletions !== undefined
   ) {
     const stat = {
       ...panelSummary,
+      host: renderedPullRequestSurface?.host,
       environmentId: panelEnvironmentId,
       additions: panelSummary.additions,
       deletions: panelSummary.deletions,
@@ -952,8 +1051,9 @@ export function PullRequestsPage() {
     (
       requestedStatsScope: PullRequestStatsScope = statsScope,
       actedEnvironmentId?: EnvironmentId,
+      includePreferred: boolean = false,
     ) => {
-      refreshList(true, actedEnvironmentId);
+      refreshList(actedEnvironmentId, includePreferred);
       const visible = visibleStatsKeys.current;
       const batches = pullRequestStatsRefreshBatches({
         requestedScope: requestedStatsScope,
@@ -981,13 +1081,9 @@ export function PullRequestsPage() {
     await Promise.all(
       queryEnvironmentIds.map((environmentId) => invalidate({ environmentId, input: {} })),
     );
-    listQuery.refresh([
-      ...listTargetsFor(preferredEnvironmentQueries),
-      ...baselineTargetsFor(preferredEnvironmentQueries),
-    ]);
     setHostReads(resetPullRequestHosts);
     setInvalidating(false);
-    refreshListAndStats(requestedStatsScope);
+    refreshListAndStats(requestedStatsScope, undefined, true);
     setDetailRefreshToken((token) => token + 1);
   };
   const {
@@ -1279,7 +1375,7 @@ export function PullRequestsPage() {
           filtered={
             menuFiltered ||
             search.state !== "open" ||
-            search.involvement !== "all" ||
+            search.involvement !== "involved" ||
             scopedProjectId !== undefined ||
             search.host !== undefined
           }
@@ -1429,7 +1525,7 @@ export function PullRequestsPage() {
     state: search.state,
     host: search.host,
     hostMenuOptions,
-    onInvolvement: (involvement: PullRequestInvolvement) => updateListScope({ involvement }),
+    onInvolvement: (involvement: PullRequestListInvolvement) => updateListScope({ involvement }),
     onState: (state: PullRequestListState) => updateListScope({ state }),
     onHost: (host: string | undefined) => updateListScope({ host }),
     searchInput,

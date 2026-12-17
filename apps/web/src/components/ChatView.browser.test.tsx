@@ -1,9 +1,16 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { scopeProjectRef, scopeThreadRef } from "@cadro/client-runtime/environment";
+import {
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@cadro/client-runtime/environment";
 import {
   EnvironmentId,
   IssueTrackerKind,
+  NodeId,
   ORCHESTRATION_V2_WS_METHODS,
+  ProviderDriverKind,
+  ProviderInstanceId,
   RunId,
   ThreadId,
   WS_METHODS,
@@ -12,6 +19,7 @@ import {
   type ThreadIssueLink,
 } from "@cadro/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@cadro/contracts/settings";
+import { threadContextRecord } from "@cadro/shared/composerContextReferences";
 import {
   compileResolvedKeybindingsConfig,
   mergeWithDefaultKeybindings,
@@ -26,7 +34,7 @@ import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
-import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
+import { DraftId, readComposerDraftPrompt, useComposerDraftStore } from "~/composerDraftStore";
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import stylesheet from "~/index.css?inline";
@@ -52,7 +60,7 @@ import {
   threadWithQuestion,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
-import { act, fakeTimers, render } from "../../test/render";
+import { act, fakeTimers, render, stubGlobal } from "../../test/render";
 
 const PNG = Uint8Array.from(
   atob(
@@ -977,15 +985,19 @@ it("selecting a side-chat tab focuses that side chat's composer", async () => {
   await expect.element(mainEditor).toHaveTextContent("main draft");
 });
 
-it("a subagent tab shows its read-only bar under no header of its own", async () => {
+it("a subagent tab adds its thread to the parent draft even without a live shell", async () => {
   const parent = threadWithHistory("subagent-parent", 1);
   const subagent = {
     ...threadWithHistory("subagent-child", 1),
+    title: "Subagent: /root/review_changes",
     providerSubagentOf: parent.id,
     olderSettled: true as const,
   };
   await page.viewport(1400, 900);
   using _environment = installFakeEnvironment([parent, subagent]);
+  using _family = answerRpc(ORCHESTRATION_V2_WS_METHODS.getThreadFamily, () =>
+    Effect.succeed({ snapshotSequence: 1, threads: [] }),
+  );
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
@@ -1001,16 +1013,125 @@ it("a subagent tab shows its read-only bar under no header of its own", async ()
     router: false,
   });
   const pane = screen.getByTestId("side-thread-pane");
-  // No header of its own: the tab names it, and only a side chat has actions to put in one.
-  await expect.element(pane.getByRole("heading", { name: subagent.title })).not.toBeInTheDocument();
+  await expect.element(pane.getByRole("heading", { name: "Review Changes" })).toBeVisible();
   await expect.element(pane.getByText("Runs on its own")).toBeVisible();
-  await expect.element(pane.getByRole("button", { name: "Add to chat" })).not.toBeInTheDocument();
+  await expect
+    .element(pane.getByRole("button", { name: /Delete side chat|Close side chat/ }))
+    .not.toBeInTheDocument();
+  await pane.getByRole("button", { name: "Add to chat" }).click();
+  expect(
+    useComposerDraftStore.getState().draftsByThreadKey[scopedThreadKey(parentRef)]?.threadContexts,
+  ).toEqual([threadContextRecord(scopeThreadRef(ENVIRONMENT_ID, subagent.id), "Review Changes")]);
   await expect
     .element(screen.getByRole("textbox", { name: `Message ${subagent.title}`, exact: true }))
     .not.toBeInTheDocument();
   await expect
     .element(screen.getByRole("textbox", { name: `Message ${parent.title}`, exact: true }))
     .toBeVisible();
+});
+
+it("a linked thread tab adds the remote reference to the local parent draft", async () => {
+  await page.viewport(1400, 900);
+  const parent = threadWithHistory("linked-parent", 1);
+  const parentRef = scopeThreadRef(ENVIRONMENT_ID, parent.id);
+  const target = {
+    viaEnvironmentId: ENVIRONMENT_ID,
+    environmentId: EnvironmentId.make("build-host"),
+    threadId: ThreadId.make("remote-task"),
+    label: "Build host",
+    title: "Check the build",
+  };
+  using _environment = installFakeEnvironment([parent]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  useRightPanelStore.getState().openLinkedThread(parentRef, target);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${parent.id}`] }),
+  );
+  await router.load();
+  await using screen = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await expect.element(screen.getByRole("heading", { name: target.title })).toBeVisible();
+  await screen.getByRole("button", { name: "Add to chat" }).click();
+  expect(
+    useComposerDraftStore.getState().draftsByThreadKey[scopedThreadKey(parentRef)]?.threadContexts,
+  ).toEqual([threadContextRecord(target, target.title)]);
+});
+
+it("navigates the grouped @ menu and attaches a historical subagent without a shell", async () => {
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  await page.viewport(1400, 900);
+  const parent = threadWithHistory("mention-parent", 1);
+  const parentRef = scopeThreadRef(ENVIRONMENT_ID, parent.id);
+  const child = scopeThreadRef(ENVIRONMENT_ID, ThreadId.make("historical-agent"));
+  using _environment = installFakeEnvironment([parent]);
+  using _files = answerRpc(WS_METHODS.projectsSearchEntries, () =>
+    Effect.succeed({ entries: [{ path: "workspace.ts", kind: "file" }], truncated: false }),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${parent.id}`] }),
+  );
+  await router.load();
+  await using screen = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await expect.element(screen.getByText(`Answer 0 for ${parent.id}.`)).toBeVisible();
+  await emitThreadEvent(parent.id, {
+    type: "subagent.updated",
+    payload: {
+      id: NodeId.make("history"),
+      threadId: parent.id,
+      runId: parent.runs[0]!.id,
+      parentNodeId: NodeId.make("root"),
+      origin: "app_owned",
+      createdBy: "agent",
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerThreadId: null,
+      childThreadId: child.threadId,
+      nativeTaskRef: null,
+      prompt: "",
+      title: "Subagent: /root/review_code",
+      model: null,
+      status: "completed",
+      result: null,
+      startedAt: null,
+      completedAt: null,
+      updatedAt: parent.runs[0]!.requestedAt,
+    },
+  });
+  await screen.getByRole("textbox", { name: `Message ${parent.title}` }).click();
+  await userEvent.keyboard("@");
+  const list = page.getByRole("listbox", { name: "Files and folders" });
+  const agent = list.getByRole("option", { name: /Review Code/ });
+  await expect.element(list.getByText("Subagents & related")).toBeVisible();
+  await expect.element(list.getByText("Files", { exact: true })).toBeVisible();
+  await expect.element(agent).toHaveAttribute("aria-selected", "true");
+  await expect
+    .element(agent)
+    .toHaveAttribute("data-composer-item-id", `thread:${scopedThreadKey(child)}`);
+  await userEvent.keyboard("{ArrowDown}");
+  await expect.element(agent).toHaveAttribute("aria-selected", "false");
+  await userEvent.keyboard("{ArrowUp}review");
+  await expect.element(list.getByText("Threads", { exact: true })).toBeVisible();
+  await expect.element(agent).toHaveAttribute("aria-selected", "true");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(list).not.toBeInTheDocument();
+  expect(
+    useComposerDraftStore.getState().draftsByThreadKey[scopedThreadKey(parentRef)]?.threadContexts,
+  ).toEqual([threadContextRecord(child, "Review Code")]);
 });
 
 it("/side sends the draft's attachments and context, and keeps them when it does not start", async () => {
@@ -1148,4 +1269,151 @@ it("opening Settings without a page event closes the composer model picker and p
   await act(() => router.navigate({ to: "/settings" }));
   await expect.element(page.getByRole("main", { name: "Settings" })).toBeVisible();
   await expect.element(permissions).not.toBeInTheDocument();
+});
+
+it("pastes oversized local files as path chips in full access and keeps the limit error otherwise", async () => {
+  const thread = threadWithHistory("oversized-local-paste", 1);
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  const editor = page.getByRole("textbox", { name: `Message ${thread.title}`, exact: true });
+  await userEvent.click(editor);
+  await insertText("extract this OLD please");
+  await userEvent.keyboard(
+    "{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}{Shift>}{ArrowLeft}{ArrowLeft}{ArrowLeft}{/Shift}",
+  );
+
+  const archive = new File(["x"], "Fight Night Round 3 (USA).7z", {
+    type: "application/x-7z-compressed",
+  });
+  Object.defineProperty(archive, "size", { value: 51 * 1024 * 1024 });
+  const dispatchFilePaste = (files: File[]) => {
+    const event = new ClipboardEvent("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", {
+      value: {
+        types: ["Files", "text/plain"],
+        files,
+        items: files.map((file) => ({
+          kind: "file",
+          type: file.type,
+          getAsFile: () => file,
+          webkitGetAsEntry: () => ({ isDirectory: false }),
+        })),
+        getData: (format: string) =>
+          format === "text/plain" ? files.map((file) => file.name).join("\n") : "",
+      },
+    });
+    editor.element().dispatchEvent(event);
+  };
+
+  {
+    using _bridge = stubGlobal("desktopBridge", {
+      getLocalEnvironmentEnabled: () => true,
+      getLocalEnvironmentBootstraps: () => [],
+      getPathForFile: (file: File) => `/tmp/${file.name}`,
+      getWindowZoomFactor: () => 1,
+    });
+    await act(() => {
+      dispatchFilePaste([archive]);
+    });
+  }
+
+  await expect
+    .element(page.getByRole("button", { name: "Preview /tmp/Fight Night Round 3 (USA).7z" }))
+    .toBeVisible();
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        text: "extract this [Fight Night Round 3 (USA).7z](/tmp/Fight%20Night%20Round%203%20%28USA%29.7z) please",
+      }),
+    ),
+  );
+
+  // Mixed ordinary-file + oversized local paste mid-prompt keeps both chips together at the caret.
+  const threadRef = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  await userEvent.click(editor);
+  await insertText("check this please");
+  await userEvent.keyboard("{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}");
+  const note = new File(["hello"], "note.txt", { type: "text/plain" });
+  {
+    using _bridge = stubGlobal("desktopBridge", {
+      getLocalEnvironmentEnabled: () => true,
+      getLocalEnvironmentBootstraps: () => [],
+      getPathForFile: (file: File) => `/tmp/${file.name}`,
+      getWindowZoomFactor: () => 1,
+    });
+    await act(() => {
+      dispatchFilePaste([note, archive]);
+    });
+  }
+  await vi.waitFor(() =>
+    expect(readComposerDraftPrompt(threadRef)).toMatch(
+      /^check this \[note\.txt\]\(t3-context:\/\/v1\/file\/[^)]+\) \[Fight Night Round 3 \(USA\)\.7z\]\(\/tmp\/Fight%20Night%20Round%203%20%28USA%29\.7z\) please$/,
+    ),
+  );
+  await act(() => {
+    useComposerDraftStore.getState().clearComposerContent(threadRef);
+  });
+
+  // On a WSL local backend, Windows paths convert before insertion.
+  {
+    const toLocalBackendPath = vi.fn(async (_backendId: string, windowsPath: string) =>
+      windowsPath.replace(/^C:\\Users\\test\\/, "/mnt/c/Users/test/").replaceAll("\\", "/"),
+    );
+    using _bridge = stubGlobal("desktopBridge", {
+      getLocalEnvironmentEnabled: () => true,
+      getLocalEnvironmentBootstraps: () => [{ id: "primary", runningDistro: "Ubuntu" }],
+      getPathForFile: (file: File) => `C:\\Users\\test\\${file.name}`,
+      toLocalBackendPath,
+      getWindowZoomFactor: () => 1,
+    });
+    await act(() => {
+      dispatchFilePaste([archive]);
+    });
+    expect(toLocalBackendPath).toHaveBeenCalledWith(
+      "primary",
+      "C:\\Users\\test\\Fight Night Round 3 (USA).7z",
+    );
+    await expect
+      .element(
+        page.getByRole("button", {
+          name: "Preview /mnt/c/Users/test/Fight Night Round 3 (USA).7z",
+        }),
+      )
+      .toBeVisible();
+  }
+
+  // Outside full access, the same local file still hits the attachment size limit error.
+  await act(() => {
+    useComposerDraftStore.getState().clearComposerContent(threadRef);
+    useComposerDraftStore.getState().setRuntimeMode(threadRef, "approval-required");
+  });
+  {
+    using _bridge = stubGlobal("desktopBridge", {
+      getLocalEnvironmentEnabled: () => true,
+      getLocalEnvironmentBootstraps: () => [],
+      getPathForFile: (file: File) => `/tmp/${file.name}`,
+      getWindowZoomFactor: () => 1,
+    });
+    await act(() => {
+      dispatchFilePaste([archive]);
+    });
+  }
+  await expect.element(page.getByText(/exceeds the .* attachment limit\./)).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: "Preview /tmp/Fight Night Round 3 (USA).7z" }))
+    .not.toBeInTheDocument();
 });

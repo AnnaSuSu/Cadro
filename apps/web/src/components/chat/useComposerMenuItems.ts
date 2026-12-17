@@ -5,9 +5,11 @@ import {
 } from "@cadro/client-runtime/thread-pull-requests";
 import {
   matchComposerEnvironmentItems,
+  matchComposerProjectItems,
   matchComposerThreadItems,
 } from "@cadro/client-runtime/composerThreadItems";
 import { useAtomValue } from "@effect/atom-react";
+import { threadKey } from "@cadro/client-runtime/state/entities";
 import { useState } from "react";
 import type {
   EnvironmentId,
@@ -28,13 +30,19 @@ import { formatProviderSkillDisplayName } from "@cadro/shared/inlineSkills";
 
 import type { ComposerTrigger } from "../../composer-logic";
 import type { DraftId } from "../../composerDraftStore";
+import { useArchivedThreadSnapshots } from "../../lib/archivedThreadsState";
 import { basenameOfPath } from "../../pierre-icons";
 import {
   getProviderSkillsForSlashMenu,
   getProviderSlashCommandsForSlashMenu,
 } from "@cadro/client-runtime/providerSkills";
 import { searchProviderSkills } from "../../providerSkillSearch";
-import { useVisibleThreadShells } from "~/state/entities";
+import {
+  useHiddenThreadKeys,
+  useProjects,
+  useQuietThreadProjection,
+  useVisibleThreadShells,
+} from "~/state/entities";
 import { useEnvironmentIdentities, useEnvironmentMachines } from "~/state/environments";
 import { offersLinkedEnvironmentsAtom } from "~/state/peerLinks";
 import {
@@ -69,6 +77,7 @@ export function useComposerMenuItems({
   linkedEnvironments,
   gitCwd,
   activeThreadId,
+  activeProjectId,
   pullRequestProjectId,
   pullRequestRepository,
   threadPullRequests,
@@ -89,6 +98,7 @@ export function useComposerMenuItems({
   readonly linkedEnvironments: ReadonlyMap<EnvironmentId, string>;
   readonly gitCwd: string | null;
   readonly activeThreadId: ThreadId | null;
+  readonly activeProjectId: ProjectId | null;
   readonly pullRequestProjectId: ProjectId | null;
   readonly pullRequestRepository: string | null;
   readonly threadPullRequests: ReadonlyArray<ThreadPullRequestLink> | undefined;
@@ -126,6 +136,11 @@ export function useComposerMenuItems({
     pullRequestTextQuery === debouncedPullRequestTextQuery ? pullRequestTextQuery : null;
   const isPathTrigger = composerTriggerKind === "path";
   const environmentThreadShells = useVisibleThreadShells(isPathTrigger);
+  const projection = useQuietThreadProjection(
+    isPathTrigger && activeThreadId !== null ? { environmentId, threadId: activeThreadId } : null,
+  )?.projection;
+  const hiddenThreadKeys = useHiddenThreadKeys();
+  const projects = useProjects();
   // Mounts older settled threads matching the mention, here and on linked machines, which shells
   // may leave out.
   useThreadSearch(
@@ -135,6 +150,23 @@ export function useComposerMenuItems({
   );
   // The user's machines feed `@` machine matches; the catalog summary is cheap and stable.
   const environmentIdentities = useEnvironmentIdentities();
+  // The live shell omits both archived and idle children. Only the former should disappear.
+  const childEnvironments = new Set(
+    projection?.subagents.map((agent) => agent.remoteChild?.environmentId ?? environmentId),
+  );
+  const { snapshots } = useArchivedThreadSnapshots(
+    environmentIdentities
+      .map((identity) => identity.environmentId)
+      .filter((id) => childEnvironments.has(id)),
+  );
+  const excludedSubagentKeys = new Set(hiddenThreadKeys);
+  for (const entry of snapshots) {
+    for (const thread of entry.snapshot.threads) {
+      excludedSubagentKeys.add(
+        threadKey({ environmentId: entry.environmentId, threadId: thread.id }),
+      );
+    }
+  }
   const environmentMachines = useEnvironmentMachines();
   const offersMachines = useAtomValue(offersLinkedEnvironmentsAtom(environmentId));
   const mentionableEnvironments = environmentIdentities.map((identity) => ({
@@ -218,6 +250,9 @@ export function useComposerMenuItems({
             environmentId,
             linkedEnvironments,
             excludeThreadId: activeThreadId,
+            activeProjectId,
+            projection: projection ?? null,
+            excludedSubagentKeys,
             query: composerTrigger.query,
             now,
           },
@@ -240,6 +275,16 @@ export function useComposerMenuItems({
           modelOptionsByInstance: modelMentions.modelOptionsByInstance,
           query: composerTrigger.query,
         }),
+        ...matchComposerProjectItems({
+          projects,
+          environmentId,
+          query: composerTrigger.query,
+        }).map((item) => ({
+          ...item,
+          group: "other" as const,
+          pathKind: "directory" as const,
+          searchTarget: { environmentId, cwd: gitCwd, query: composerTrigger.query.trim() },
+        })),
         ...workspaceEntries.entries.map((entry) => ({
           id: `path:${entry.kind}:${entry.path}`,
           type: "path" as const,

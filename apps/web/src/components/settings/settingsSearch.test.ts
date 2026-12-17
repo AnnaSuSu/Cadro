@@ -106,6 +106,20 @@ describe("searchSettings", () => {
     });
   });
 
+  it("finds the gateway and server list in Tools before the gateway is enabled", () => {
+    const paths = settingsNavGroups(false).flatMap((group) => group.paths);
+    expect(paths).toContain("/settings/tools");
+    expect(searchSettings("MCP gateway")[0]).toMatchObject({
+      id: "mcp-gateway",
+      to: "/settings/tools",
+    });
+    expect(searchSettings("import mcp servers")[0]).toMatchObject({
+      id: "mcp-servers",
+      to: "/settings/tools",
+    });
+    expect(searchSettings("MCP gateway").map((item) => item.to)).not.toContain("/settings/labs");
+  });
+
   it("includes Voice in settings nav and search", () => {
     expect(settingsNavGroups(false).flatMap((group) => group.paths)).toContain("/settings/voice");
     expect(searchSettings("voice").some((item) => item.to === "/settings/voice")).toBe(true);
@@ -157,7 +171,6 @@ describe("searchSettings", () => {
       "follow-change-request-templates",
       "git-fetch-interval",
       "network-access",
-      "provider-health-check-interval",
       "source-control-writer-model",
       "review-guide-model",
       "review-guide-instructions",

@@ -396,7 +396,7 @@ export function applyServerSettingsPatch(
     setProviderModelOrder,
     providerModelPreferences,
     automaticGitFetchInterval,
-    providerHealthRefreshInterval,
+    providerHealthRefreshInterval: _legacyProviderHealthRefreshInterval,
     backgroundActivityProfile,
     backgroundActivity,
     worktreeCleanup: worktreeCleanupPatch,
@@ -407,6 +407,7 @@ export function applyServerSettingsPatch(
     sourceControlHosts: sourceControlHostsPatch,
     usagePriceOverrides: usagePriceOverridesPatch,
     usageModelAliases: usageModelAliasesPatch,
+    mcpServers: mcpServersPatch,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     projectSettingsOverrides: projectSettingsOverridesPatch,
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
@@ -416,38 +417,23 @@ export function applyServerSettingsPatch(
   } = patch;
   const currentBackgroundActivity = normalizeServerBackgroundActivitySettings(current);
   const backgroundActivityPatch =
-    backgroundActivityProfile !== undefined
+    automaticGitFetchInterval !== undefined
       ? {
           schemaVersion: 1 as const,
-          profile:
-            automaticGitFetchInterval !== undefined || providerHealthRefreshInterval !== undefined
-              ? ("custom" as const)
-              : backgroundActivityProfile,
-          ...(automaticGitFetchInterval !== undefined || providerHealthRefreshInterval !== undefined
-            ? { baseProfile: backgroundActivityProfile }
-            : {}),
+          profile: "custom" as const,
+          baseProfile:
+            backgroundActivityProfile ??
+            getBackgroundActivityBaseProfile(currentBackgroundActivity),
           overrides: {
-            ...(automaticGitFetchInterval !== undefined ? { automaticGitFetchInterval } : {}),
-            ...(providerHealthRefreshInterval !== undefined
-              ? { providerHealthRefreshInterval }
+            ...(backgroundActivityProfile === undefined &&
+            currentBackgroundActivity.profile === "custom"
+              ? currentBackgroundActivity.overrides
               : {}),
+            automaticGitFetchInterval,
           },
         }
-      : automaticGitFetchInterval !== undefined || providerHealthRefreshInterval !== undefined
-        ? {
-            schemaVersion: 1 as const,
-            profile: "custom" as const,
-            baseProfile: getBackgroundActivityBaseProfile(currentBackgroundActivity),
-            overrides: {
-              ...(currentBackgroundActivity.profile === "custom"
-                ? currentBackgroundActivity.overrides
-                : {}),
-              ...(automaticGitFetchInterval !== undefined ? { automaticGitFetchInterval } : {}),
-              ...(providerHealthRefreshInterval !== undefined
-                ? { providerHealthRefreshInterval }
-                : {}),
-            },
-          }
+      : backgroundActivityProfile !== undefined
+        ? { schemaVersion: 1 as const, profile: backgroundActivityProfile, overrides: {} }
         : undefined;
   const initialFavorites =
     patch.favorites ?? current.favorites ?? migrateModelPreferences?.favorites ?? null;
@@ -642,6 +628,12 @@ export function applyServerSettingsPatch(
           ),
         }
       : {}),
+    // Each server is replaced whole: deepMerge would mix a stdio and an http
+    // transport, or keep a variable the client removed.
+    ...(mcpServersPatch !== undefined
+      ? { mcpServers: mergeSettingsEntries(current.mcpServers, mcpServersPatch) }
+      : {}),
+    ...(patch.disabledSkills !== undefined ? { disabledSkills: patch.disabledSkills } : {}),
     ...(patch.sourceControlWriterModelSelection !== undefined
       ? { sourceControlWriterModelSelection: patch.sourceControlWriterModelSelection }
       : {}),
@@ -649,7 +641,6 @@ export function applyServerSettingsPatch(
       ? { reviewGuideModelSelection: patch.reviewGuideModelSelection }
       : {}),
     ...(automaticGitFetchInterval !== undefined ? { automaticGitFetchInterval } : {}),
-    ...(providerHealthRefreshInterval !== undefined ? { providerHealthRefreshInterval } : {}),
   };
   const normalizedBackgroundActivity = normalizeBackgroundActivitySettings(
     nextWithReplacementsBase.backgroundActivity,

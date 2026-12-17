@@ -7,7 +7,15 @@ import type {
 } from "@cadro/contracts";
 import { formatAttachmentSize } from "@cadro/client-runtime/state/attachments";
 import { T, useGT, useMessages } from "gt-react";
-import { CircleAlertIcon, ImageIcon, PaperclipIcon, PlayIcon, XIcon } from "lucide-react";
+import {
+  CircleAlertIcon,
+  FileIcon,
+  FolderIcon,
+  ImageIcon,
+  PaperclipIcon,
+  PlayIcon,
+  XIcon,
+} from "lucide-react";
 import { type ComponentProps, type Ref, useLayoutEffect, useRef } from "react";
 
 import {
@@ -36,6 +44,7 @@ import { AttachmentFilePreview } from "../files/AttachmentFilePreview";
 import { AttachmentImage } from "../media/AttachmentImage";
 import { Button } from "../ui/button";
 import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ComposerImageThumbnail } from "./ComposerImageThumbnail";
 import { composerFloatingLayerProps } from "./composerEventScope";
@@ -762,28 +771,71 @@ export function ComposerAttachInput({
   );
 }
 
-export function ComposerAttachButton({ onOpenPicker }: { readonly onOpenPicker: () => void }) {
+export function ComposerAttachButton({
+  onOpenPicker,
+  onPickFolder,
+}: {
+  readonly onOpenPicker: () => void;
+  readonly onPickFolder?: (() => void) | undefined;
+}) {
   const gt = useGT();
+  const icon = <PaperclipIcon className="translate-y-px" />;
+  if (onPickFolder === undefined) {
+    return (
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={onOpenPicker}
+              aria-label={gt("Attach files")}
+            />
+          }
+        >
+          {icon}
+        </TooltipTrigger>
+        <TooltipPopup>
+          <T>Attach files</T>
+        </TooltipPopup>
+      </Tooltip>
+    );
+  }
   return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            onPointerDown={(event) => event.preventDefault()}
-            onClick={onOpenPicker}
-            aria-label={gt("Attach files")}
-          />
-        }
-      >
-        {/* The clip's weight sits in its upper loop; 1px down reads as centered on the row. */}
-        <PaperclipIcon className="translate-y-px" />
-      </TooltipTrigger>
-      <TooltipPopup>
-        <T>Attach files</T>
-      </TooltipPopup>
-    </Tooltip>
+    <Menu>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <MenuTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={gt("Attach files or a folder")}
+                />
+              }
+            />
+          }
+        >
+          {icon}
+        </TooltipTrigger>
+        <TooltipPopup>
+          <T>Attach files or a folder</T>
+        </TooltipPopup>
+      </Tooltip>
+      <MenuPopup align="start" {...composerFloatingLayerProps}>
+        <MenuItem onClick={onOpenPicker}>
+          <FileIcon />
+          <T context="attach menu item, opens a file picker">Files…</T>
+        </MenuItem>
+        <MenuItem onClick={onPickFolder}>
+          <FolderIcon />
+          <T context="attach menu item, opens a folder picker">Folder…</T>
+        </MenuItem>
+      </MenuPopup>
+    </Menu>
   );
 }

@@ -15,12 +15,10 @@ import {
 } from "@cadro/contracts/settings";
 import {
   getBackgroundActivityBaseProfile,
-  normalizeBackgroundActivitySettings,
   normalizeServerBackgroundActivitySettings,
   resolveServerBackgroundActivitySettings,
 } from "@cadro/shared/backgroundActivitySettings";
 import * as Duration from "effect/Duration";
-import * as Equal from "effect/Equal";
 import { msg } from "gt-react";
 
 import { m, type MessageResolver } from "../../i18n/messages";
@@ -56,26 +54,10 @@ export function rememberEnabledProjectGroupingMode(mode: SidebarProjectGroupingM
   } catch {}
 }
 
-export function hasChangedBackgroundActivitySettings(
-  settings: Pick<
-    UnifiedSettings,
-    | "backgroundActivity"
-    | "backgroundActivityProfile"
-    | "automaticGitFetchInterval"
-    | "providerHealthRefreshInterval"
-  >,
-): boolean {
+export function hasChangedBackgroundActivitySettings(settings: ServerSettings): boolean {
   return (
-    !Equal.equals(settings.backgroundActivity, DEFAULT_UNIFIED_SETTINGS.backgroundActivity) ||
-    settings.backgroundActivityProfile !== DEFAULT_UNIFIED_SETTINGS.backgroundActivityProfile ||
-    !Equal.equals(
-      settings.automaticGitFetchInterval,
-      DEFAULT_UNIFIED_SETTINGS.automaticGitFetchInterval,
-    ) ||
-    !Equal.equals(
-      settings.providerHealthRefreshInterval,
-      DEFAULT_UNIFIED_SETTINGS.providerHealthRefreshInterval,
-    )
+    resolveBackgroundActivityProfileOption(settings) !==
+    DEFAULT_UNIFIED_SETTINGS.backgroundActivity.profile
   );
 }
 
@@ -190,22 +172,7 @@ export function getChangedBrowserSettingLabels(
 export function resolveBackgroundActivityProfileOption(
   settings: ServerSettings,
 ): BackgroundActivityProfile | "advanced" {
-  const resolved = resolveServerBackgroundActivitySettings(settings);
-  const normalized = normalizeBackgroundActivitySettings({
-    schemaVersion: 1,
-    profile: "custom",
-    baseProfile: resolved.profile,
-    overrides: {
-      automaticGitFetchInterval: resolved.automaticGitFetchInterval,
-      providerHealthRefreshInterval: resolved.providerHealthRefreshInterval,
-      hostPowerMonitorActiveInterval: resolved.hostPowerMonitorActiveInterval,
-      hostPowerMonitorIdleInterval: resolved.hostPowerMonitorIdleInterval,
-      pauseWhenHostLocked: resolved.pauseWhenHostLocked,
-      pauseWhenHostLowPower: resolved.pauseWhenHostLowPower,
-      pauseWhenClientLowPower: resolved.pauseWhenClientLowPower,
-      pauseWhenOnBattery: resolved.pauseWhenOnBattery,
-    },
-  });
+  const normalized = normalizeServerBackgroundActivitySettings(settings);
   return normalized.profile === "custom" ? "advanced" : normalized.profile;
 }
 
@@ -241,8 +208,6 @@ export function buildProviderInstanceUpdatePatch(input: {
   };
 }
 
-export const PROVIDER_HEALTH_INTERVAL_STEP_SECONDS = 30;
-
 type BackgroundActivityOverridePatch = Partial<{
   [K in keyof BackgroundActivitySettings["overrides"]]:
     | BackgroundActivitySettings["overrides"][K]
@@ -267,7 +232,6 @@ export function backgroundActivityOverrideSettings(
 ) {
   const nextOverrides: BackgroundActivityOverridePatch = {
     automaticGitFetchInterval: resolved.automaticGitFetchInterval,
-    providerHealthRefreshInterval: resolved.providerHealthRefreshInterval,
     hostPowerMonitorActiveInterval: resolved.hostPowerMonitorActiveInterval,
     hostPowerMonitorIdleInterval: resolved.hostPowerMonitorIdleInterval,
     pauseWhenHostLocked: resolved.pauseWhenHostLocked,

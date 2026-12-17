@@ -1,5 +1,4 @@
 import {
-  DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL,
   HttpQuotaResponse,
   UsageLimitSourceError,
   type UsageLimitSourceConsumeResetCreditInput,
@@ -11,11 +10,9 @@ import {
   type UsageLimitSourceId,
   type UsageLimitSourceSnapshot,
 } from "@cadro/contracts";
-import { resolveServerBackgroundActivitySettings } from "@cadro/shared/backgroundActivitySettings";
 import { hubRoutes } from "@cadro/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
@@ -27,7 +24,6 @@ import * as Stream from "effect/Stream";
 import * as HttpClientError from "effect/http/HttpClientError";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
-import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as SecretResolver from "@cadro/secret-provider-core/server/SecretResolver";
 import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
 import { resolveSettingsSecrets } from "../secrets/settingsSecretValue.ts";
@@ -133,7 +129,6 @@ export const make = Effect.gen(function* () {
   const http = yield* HttpClient.HttpClient;
   const settingsService = yield* Settings.ServerSettingsService;
   const secrets = yield* SecretResolver.SecretResolver;
-  const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
   const readManagementKey = Effect.fn("UsageLimitSources.readManagementKey")(function* (
     config: UsageLimitSourceConfig,
   ) {
@@ -263,31 +258,14 @@ export const make = Effect.gen(function* () {
   yield* settingsService.streamChanges.pipe(
     Stream.map((settings) => settings.usageLimitSources),
     Stream.changes,
-    Stream.runForEach(() => refresh),
-    Effect.forkScoped,
-  );
-
-  const interval = settingsService.getSettings.pipe(
-    Effect.map(
-      (settings) => resolveServerBackgroundActivitySettings(settings).providerHealthRefreshInterval,
-    ),
-    Effect.orElseSucceed(() => DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL),
-  );
-  yield* Effect.forever(
-    interval.pipe(
-      Effect.flatMap((wait) => Effect.sleep(Duration.isPositive(wait) ? wait : "60 seconds")),
-      Effect.andThen(interval),
-      Effect.flatMap((current) =>
-        Duration.isPositive(current)
-          ? backgroundPolicy.shouldRunScopeWork({ type: "provider-status" })
-          : Effect.succeed(false),
+    Stream.runForEach((sources) =>
+      Ref.get(stateRef).pipe(
+        Effect.flatMap((current) => publish(current.filter(({ id }) => sources[id]?.enabled))),
+        refreshLock.withPermits(1),
       ),
-      Effect.flatMap((shouldRun) => (shouldRun ? refresh : Effect.void)),
-      Effect.ignoreCause({ log: true }),
     ),
-  ).pipe(Effect.forkScoped);
-
-  yield* refresh.pipe(Effect.forkScoped);
+    Effect.forkScoped({ startImmediately: true }),
+  );
 
   return {
     current: Ref.get(stateRef),
@@ -353,14 +331,9 @@ export const layerResetFallback = Layer.effect(
     return {
       resetAt: Effect.fn("UsageLimitResetFallback.resetAt")(function* (driver, endpoint, model) {
         // Only the hub at the instance's endpoint serves its turns.
-        const atEndpoint = Effect.map(sources.current, (current) =>
-          current.filter((source) => source.origin === endpoint),
-        );
-        if ((yield* atEndpoint).length === 0) return null;
-        // The pool usually ran out after the last poll, so the cached accounts still show room.
-        yield* sources.refresh.pipe(Effect.timeout("5 seconds"), Effect.ignore);
+        const current = yield* sources.current;
         return hubPoolResetAt(
-          yield* atEndpoint,
+          current.filter((source) => source.origin === endpoint),
           driver,
           model,
           DateTime.toEpochMillis(yield* DateTime.now),

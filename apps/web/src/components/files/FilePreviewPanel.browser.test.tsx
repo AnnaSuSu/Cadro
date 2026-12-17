@@ -7,6 +7,7 @@ import { cdp, userEvent } from "vite-plus/test/browser";
 import { act, fakeTimers, render } from "../../../test/render";
 import appCss from "~/index.css?inline";
 import { isMacPlatform } from "~/lib/utils";
+import { ComposerHandleContext, type ComposerHandleRef } from "~/composerHandleContext";
 import {
   createWorkspaceFocusController,
   startWorkspaceFocus,
@@ -706,6 +707,19 @@ describe("open file in preview browser", () => {
   });
 });
 
+describe("save file", () => {
+  it("offers one Save file, whether the toolbar or the preview provides it", async () => {
+    using _settings = setup();
+    state.file = { relativePath: "notes.txt", contents: "notes", byteLength: 5, truncated: false };
+    await using screen = await render(filePreview("notes.txt"));
+    await expect.element(screen.getByRole("button", { name: "Save file" })).toBeVisible();
+
+    await screen.rerender(documentPreview("mutation-1", "revision-1"));
+    await expect.element(screen.getByTestId("office-preview")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save file" }).elements()).toHaveLength(1);
+  });
+});
+
 describe("rendered Markdown select all", () => {
   it("selects only the rendered file, including after a task toggle", async () => {
     using _settings = setup();
@@ -744,6 +758,55 @@ describe("rendered Markdown relative images", () => {
     await vi.waitFor(() => expect(state.assetResources).not.toHaveLength(0));
     expect(state.assetResources).toContainEqual(
       expect.objectContaining({ _tag: "media-file", path: expectedPath }),
+    );
+  });
+});
+
+describe("add file to chat", () => {
+  it("inserts a file mention into the active composer for workspace and host files", async () => {
+    using _settings = setup();
+    const insertTextAtEnd = vi.fn(() => true);
+    const composerRef: ComposerHandleRef = {
+      current: { insertTextAtEnd } as unknown as NonNullable<ComposerHandleRef["current"]>,
+    };
+    state.file = {
+      relativePath: "notes/tracking/sync.md",
+      contents: "# Sync\n",
+      byteLength: 7,
+      truncated: false,
+    };
+
+    await using screen = await render(
+      <ComposerHandleContext value={composerRef}>
+        {filePreview("notes/tracking/sync.md")}
+      </ComposerHandleContext>,
+    );
+
+    const addButton = screen.getByRole("button", { name: "Add to chat" });
+    await expect.element(addButton).toBeVisible();
+    await userEvent.click(addButton);
+    expect(insertTextAtEnd).toHaveBeenCalledWith("[sync.md](notes/tracking/sync.md) ", {
+      ensureLeadingBoundary: true,
+    });
+
+    insertTextAtEnd.mockClear();
+    state.file = {
+      relativePath: "/tmp/external report.md",
+      contents: "# Report\n",
+      byteLength: 9,
+      truncated: false,
+    };
+    await screen.rerender(
+      <ComposerHandleContext value={composerRef}>
+        {filePreview("/tmp/external report.md")}
+      </ComposerHandleContext>,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Add to chat" }));
+    expect(insertTextAtEnd).toHaveBeenCalledWith(
+      "[external report.md](/tmp/external%20report.md) ",
+      {
+        ensureLeadingBoundary: true,
+      },
     );
   });
 });

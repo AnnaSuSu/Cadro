@@ -1,12 +1,17 @@
 import { EnvironmentId, ProjectId } from "@cadro/contracts";
 import { savedViewNameError } from "@cadro/client-runtime/saved-views";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   pullRequestListPreferences,
   type PullRequestListPreferences,
 } from "./pullRequestListPreferences";
-import { pullRequestSavedViewPatch, pullRequestViewMatches } from "./pullRequestSavedViews";
+import {
+  PULL_REQUEST_SAVED_VIEWS,
+  pullRequestSavedViewPatch,
+  pullRequestViewMatches,
+} from "./pullRequestSavedViews";
 
 const preferences = {
   involvement: "reviewing",
@@ -23,8 +28,18 @@ const preferences = {
   sort: "updated",
 } as const satisfies PullRequestListPreferences;
 const view = { id: "review", name: "PRs Requesting My Review", preferences };
+const decodeSavedViews = Schema.decodeUnknownSync(PULL_REQUEST_SAVED_VIEWS.schema);
 
 describe("saved PR views", () => {
+  it("decodes involved and older saved scopes without migrating explicit All views", () => {
+    const views = ["involved", "all", "reviewing", "authored"].map((involvement) => ({
+      id: involvement,
+      name: involvement,
+      preferences: { involvement, state: "open" },
+    }));
+    expect(decodeSavedViews(views)).toEqual(views);
+  });
+
   it("replaces all filters while preserving the selected PR", () => {
     const current = {
       ...preferences,

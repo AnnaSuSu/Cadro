@@ -3,7 +3,6 @@ import type {
   EnvironmentId,
   ProjectId,
   PullRequestFilterOptionsInput,
-  PullRequestInvolvement,
   PullRequestListFilters,
   PullRequestListState,
   SourceControlProviderKind,
@@ -30,6 +29,7 @@ import { type EnvironmentQueryTarget, usePullRequestFilterOptions } from "~/stat
 import { ProjectFavicon, type ProjectFaviconProject } from "../ProjectFavicon";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import { Button } from "../ui/button";
+import type { PullRequestListInvolvement } from "./pullRequestListPreferences";
 
 import {
   Menu,
@@ -545,9 +545,9 @@ export function PullRequestFiltersMenu({
   state: PullRequestListState;
   stateOptions: ReadonlyArray<PullRequestFilterOption<PullRequestListState>>;
   onState: (state: PullRequestListState) => void;
-  involvement: PullRequestInvolvement;
-  involvementOptions: ReadonlyArray<PullRequestFilterOption<PullRequestInvolvement>>;
-  onInvolvement: (involvement: PullRequestInvolvement) => void;
+  involvement: PullRequestListInvolvement;
+  involvementOptions: ReadonlyArray<PullRequestFilterOption<PullRequestListInvolvement>>;
+  onInvolvement: (involvement: PullRequestListInvolvement) => void;
   filters: PullRequestListFilters;
   onFilters: (filters: PullRequestListFilters) => void;
   authorOptions?: ReadonlyArray<PullRequestAuthorFacet>;
@@ -570,7 +570,7 @@ export function PullRequestFiltersMenu({
   const selectedLabels = (filters.labels ?? []).flatMap((group) => group);
   const filterCount = [
     state !== "open",
-    involvement !== "all",
+    involvement !== "involved",
     host,
     server,
     projectId,

@@ -46,6 +46,8 @@ vi.mock("~/state/queries", () => ({ useProjectPathSearch: () => pathSearch }));
 vi.mock("~/fileContextMenu", () => ({
   useFileContextMenu: () => ({ buildItems: () => [], activate: () => Promise.resolve() }),
 }));
+const downloadFile = vi.fn();
+vi.mock("./useFileDownload", () => ({ useFileDownload: () => downloadFile }));
 vi.mock("~/hooks/useWorkspaceMutationRefresh", () => ({ useWorkspaceMutationRefresh: () => {} }));
 
 function findTreeRow(path: string): HTMLElement | null {
@@ -129,6 +131,74 @@ describe("FileBrowserPanel", () => {
     await expect.element(action).toHaveFocus();
     await userEvent.keyboard("{Escape}");
     await vi.waitFor(() => expect((row.getRootNode() as ShadowRoot).activeElement).toBe(row));
+  });
+
+  it("offers Download for files and leaves it out of the folder menu", async () => {
+    await using _screen = await render(
+      <FileBrowserPanel
+        environmentId={EnvironmentId.make("env-files")}
+        cwd="/repo"
+        projectName="repo"
+        selectedPath={null}
+        selectedPathRevealId={0}
+        onOpenFile={() => {}}
+        workspaceMutationId={null}
+      />,
+    );
+    using _menu = { [Symbol.dispose]: () => dismissContextMenu() };
+    await vi.waitFor(() => expect(findTreeRow("README.md")).not.toBeNull());
+    const openMenu = (path: string) =>
+      findTreeRow(path)!.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          button: 2,
+        }),
+      );
+    const download = page.getByRole("menuitem", { name: "Download", exact: true });
+    openMenu("src/");
+    await expect.element(page.getByRole("menuitem", { name: "Copy mention" })).toBeVisible();
+    await expect.element(download).not.toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+
+    openMenu("README.md");
+    await userEvent.click(download);
+    expect(downloadFile).toHaveBeenCalledWith("/repo", "README.md");
+  });
+
+  it("offers Open preview for markdown files and opens them rendered", async () => {
+    const onOpenFilePreview = vi.fn();
+    await using _screen = await render(
+      <FileBrowserPanel
+        environmentId={EnvironmentId.make("env-files")}
+        cwd="/repo"
+        projectName="repo"
+        selectedPath={null}
+        selectedPathRevealId={0}
+        onOpenFile={() => {}}
+        onOpenFilePreview={onOpenFilePreview}
+        workspaceMutationId={null}
+      />,
+    );
+    using _menu = { [Symbol.dispose]: () => dismissContextMenu() };
+    await vi.waitFor(() => expect(findTreeRow("README.md")).not.toBeNull());
+    const action = page.getByRole("menuitem", { name: "Open preview", exact: true });
+
+    findTreeRow("src/")!.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true, composed: true, button: 2 }),
+    );
+    await expect
+      .element(page.getByRole("menuitem", { name: "Copy mention", exact: true }))
+      .toBeVisible();
+    await expect.element(action).not.toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+
+    findTreeRow("README.md")!.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true, composed: true, button: 2 }),
+    );
+    await userEvent.click(action);
+    expect(onOpenFilePreview).toHaveBeenCalledWith("README.md");
   });
 
   it("dragging a file row carries a composer mention without opening it, and dragend releases it", async () => {

@@ -11,8 +11,9 @@ consume the runtime. Keeping retry and session ownership here prevents competing
   failures use jittered, capped exponential backoff that resets only after a connection stays up;
   offline and auth failures wait for an explicit wakeup.
 - Foregrounding, network changes, explicit retries, and offline reports probe the established
-  session rather than blindly reconnecting (OS offline reports are often wrong, especially for
-  loopback). Only a failed probe replaces the socket.
+  session (OS offline reports can be wrong, especially for loopback). When a mobile resume probe
+  stays unanswered, the supervisor connects a replacement in parallel and keeps whichever socket
+  answers first.
 - The [registry](../../packages/client-runtime/src/connection/registry.ts) scopes connections by
   environment. An involuntary disconnect keeps the registration and cached projections; explicit
   removal closes the scope and clears credentials, caches, and drafts. Cloud-account changes apply

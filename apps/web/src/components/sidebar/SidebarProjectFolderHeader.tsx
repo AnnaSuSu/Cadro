@@ -37,6 +37,8 @@ export function sidebarFolderRowId(projectKey: string) {
  */
 export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHeader(props: {
   group: SidebarProjectSnapshot;
+  projectDropKey?: string;
+  isDropTarget?: boolean;
   collapsed: boolean;
   showsChildren: boolean;
   followsExpandedFolder?: boolean;
@@ -67,10 +69,11 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
         })),
       )
     : null;
-  const Folder = props.showsChildren ? FolderOpenIcon : FolderClosedIcon;
+  const Folder = props.showsChildren || props.isDropTarget ? FolderOpenIcon : FolderClosedIcon;
   return (
     <li
       data-testid="sidebar-project-folder"
+      data-sidebar-project-drop-key={props.projectDropKey}
       className={cn(
         "group/project-folder relative list-none",
         props.followsExpandedFolder && "mt-2",
@@ -89,17 +92,23 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             contextMenuSourceOf(event),
           );
         }}
-        className="flex h-[30px] w-full cursor-pointer items-center gap-2 rounded-(--sidebar-row-radius) px-2 group-hover/project-folder:pe-9 group-focus-within/project-folder:pe-9 pointer-coarse:pe-9 text-left outline-none motion-safe:transition-colors motion-safe:duration-100 hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        className={cn(
+          "flex h-[30px] w-full cursor-pointer items-center gap-2 rounded-(--sidebar-row-radius) px-2 group-hover/project-folder:pe-9 group-focus-within/project-folder:pe-9 pointer-coarse:pe-9 text-left outline-none motion-safe:transition-colors motion-safe:duration-100",
+          props.isDropTarget
+            ? "bg-primary/12 text-foreground ring-1 ring-inset ring-primary/50"
+            : "text-sidebar-foreground hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+        )}
       >
         <span className="grid size-4 shrink-0 place-items-center">
           <Folder
             aria-hidden
-            className="size-[15px] stroke-(length:--sidebar-icon-stroke) text-sidebar-foreground"
+            className={cn(
+              "size-[15px] stroke-(length:--sidebar-icon-stroke)",
+              props.isDropTarget && "text-primary",
+            )}
           />
         </span>
-        <span className="min-w-0 flex-1 truncate text-sm font-normal text-sidebar-foreground">
-          {group.displayName}
-        </span>
+        <span className="min-w-0 flex-1 truncate text-sm font-normal">{group.displayName}</span>
         {dot ? (
           <span className={cn("size-1.5 shrink-0 rounded-full", FOLDER_DOT_CLASS_NAME[dot])}>
             <span className="sr-only">{m(FOLDER_DOT_LABEL[dot])}</span>

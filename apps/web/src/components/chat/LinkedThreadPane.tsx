@@ -1,9 +1,12 @@
+import { scopeThreadRef } from "@cadro/client-runtime/environment";
 import { isLinkedThreadWorking, linkedThreadFailure } from "@cadro/client-runtime/linked-thread";
 import type { ScopedThreadRef } from "@cadro/contracts";
+import { threadContextRecord } from "@cadro/shared/composerContextReferences";
 import { T, useGT, useMessages, Var } from "gt-react";
-import { EyeIcon, PlugIcon } from "lucide-react";
+import { EyeIcon, MessageSquarePlusIcon, PlugIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
+import { useComposerDraftStore } from "../../composerDraftStore";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { type LinkedThreadSurface, linkedThreadTitle } from "../../linkedThreadSurface";
 import { useEnvironment } from "../../state/environments";
@@ -82,7 +85,7 @@ export function LinkedThread(props: {
   readonly surface: LinkedThreadSurface;
   /** Whether it is showing; the stream runs only while it is. */
   readonly visible: boolean;
-  /** What sits above the timeline on the main screen; a tab already names the thread. */
+  /** What sits above the timeline, outside the scrolling messages. */
   readonly renderHeader?: (title: string) => ReactNode;
 }) {
   const { surface, panelRef } = props;
@@ -264,5 +267,30 @@ export function LinkedThreadPane(props: {
   /** Whether the tab is showing. */
   readonly visible: boolean;
 }) {
-  return <LinkedThread panelRef={props.panelRef} surface={props.surface} visible={props.visible} />;
+  const { panelRef, surface } = props;
+  const threadRef = scopeThreadRef(surface.environmentId, surface.threadId);
+  return (
+    <LinkedThread
+      {...props}
+      renderHeader={(title) => (
+        <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border pr-1.5 pl-3">
+          <h2 className="min-w-0 flex-1 truncate text-xs font-medium">{title}</h2>
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={() => {
+              useComposerDraftStore
+                .getState()
+                .addThreadContexts(panelRef, [threadContextRecord(threadRef, title)], {
+                  insertAtCaret: false,
+                });
+            }}
+          >
+            <MessageSquarePlusIcon aria-hidden />
+            <T>Add to chat</T>
+          </Button>
+        </div>
+      )}
+    />
+  );
 }

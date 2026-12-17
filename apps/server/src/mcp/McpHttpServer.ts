@@ -50,6 +50,10 @@ import { HTML_RENDER_TOOL_NAME } from "@cadro/shared/htmlRender";
 import { compactCadroMcpToolOutput } from "@cadro/shared/toolOutput";
 import * as McpProviderSessions from "@cadro/provider-core/server/McpProviderSessions";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@cadro/provider-core/server/mcpSession";
+import {
+  CODEX_DIRECT_ONLY_TOOLS,
+  CODEX_DIRECT_TOOLS_HEADER,
+} from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import * as PreviewControlsHandlers from "./toolkits/previewControls/handlers.ts";
@@ -1327,6 +1331,13 @@ const layerDeferredListing = McpServer.visibility(
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
       const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
+      if (
+        providerSessionId !== undefined &&
+        headers[CODEX_DIRECT_TOOLS_HEADER]?.trim() === "1" &&
+        !CODEX_DIRECT_ONLY_TOOLS.includes(target)
+      ) {
+        return false;
+      }
       if (
         (headers[MCP_TOOL_EXPOSURE_HEADER] ?? headers["t3-tool-exposure"]) !== "deferred" ||
         providerSessionId === undefined

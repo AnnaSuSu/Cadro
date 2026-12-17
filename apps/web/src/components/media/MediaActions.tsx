@@ -1,13 +1,11 @@
+import { imageMimeType } from "@cadro/shared/image";
 import { thrownErrorMessage } from "@cadro/client-runtime/errors";
 import { contextMenuSourceOf } from "../../contextMenuSource";
 import {
   formatFilePathForClipboard,
   type MediaActionId,
 } from "@cadro/client-runtime/media-actions";
-import {
-  mediaReferenceFileName,
-  type MediaReference,
-} from "@cadro/client-runtime/media-reference";
+import { mediaReferenceFileName, type MediaReference } from "@cadro/client-runtime/media-reference";
 import { resolveAssetUrl } from "@cadro/client-runtime/state/assets";
 import { settlePromise, squashAtomCommandFailure } from "@cadro/client-runtime/state/runtime";
 import {
@@ -33,7 +31,7 @@ import { m } from "../../i18n/messages";
 import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { downloadMedia, readMediaPng } from "./mediaContent";
+import { downloadMedia, readMediaBlob, readMediaPng } from "./mediaContent";
 
 export interface MediaActionSource {
   readonly kind: "image" | "video";
@@ -114,7 +112,15 @@ export function useMediaActions(source: MediaActionSource) {
       new ClipboardItem({ "image/png": actionUrl().then(readMediaPng) }),
     ]);
   };
-  return { save, copyImage, canReadMedia, assertCanReadMedia };
+  const readAttachmentFile = async () => {
+    const blob = await readMediaBlob(await actionUrl());
+    const reportedType = blob.type.split(";", 1)[0]?.trim() ?? "";
+    const name = mediaFileName(source);
+    const inferredType =
+      source.kind === "image" ? imageMimeType({ name, mimeType: reportedType }) : null;
+    return new File([blob], name, { type: inferredType ?? reportedType });
+  };
+  return { save, copyImage, readAttachmentFile, canReadMedia, assertCanReadMedia };
 }
 
 export function MediaActions({

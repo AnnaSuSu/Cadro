@@ -740,9 +740,29 @@ describe("serverSettings helpers", () => {
     });
     expect(next.backgroundActivityProfile).toBe("battery-saver");
     expect(Duration.toMillis(next.automaticGitFetchInterval)).toBe(0);
-    expect(Duration.toMillis(next.providerHealthRefreshInterval)).toBe(
-      Duration.toMillis(Duration.minutes(15)),
-    );
+    expect(next.providerHealthRefreshInterval).toEqual(Duration.zero);
+  });
+
+  it.each([0, 300_000])("ignores a legacy provider health interval of %i ms", (interval) => {
+    for (const input of [
+      { providerHealthRefreshInterval: interval },
+      {
+        backgroundActivity: {
+          schemaVersion: 1,
+          profile: "custom",
+          baseProfile: "balanced",
+          overrides: { providerHealthRefreshInterval: interval },
+        },
+      },
+    ]) {
+      const settings = decodeServerSettings(input);
+      expect(
+        resolveServerBackgroundActivitySettings(settings).providerHealthRefreshInterval,
+      ).toEqual(Duration.zero);
+      const next = applyServerSettingsPatch(settings, {});
+      expect(next.backgroundActivity).toEqual(DEFAULT_SERVER_SETTINGS.backgroundActivity);
+      expect(next.providerHealthRefreshInterval).toEqual(Duration.zero);
+    }
   });
 
   it("turns legacy interval patches into custom background activity overrides", () => {
@@ -785,12 +805,11 @@ describe("serverSettings helpers", () => {
       baseProfile: "performance",
       overrides: {
         automaticGitFetchInterval: Duration.seconds(7),
-        providerHealthRefreshInterval: Duration.minutes(4),
       },
     });
     expect(next.backgroundActivityProfile).toBe("performance");
     expect(Duration.toMillis(next.automaticGitFetchInterval)).toBe(7_000);
-    expect(Duration.toMillis(next.providerHealthRefreshInterval)).toBe(240_000);
+    expect(next.providerHealthRefreshInterval).toEqual(Duration.zero);
   });
 
   it("does not reactivate dormant overrides from a concrete profile", () => {
@@ -900,7 +919,6 @@ describe("serverSettings helpers", () => {
       baseProfile: "performance",
       overrides: {
         automaticGitFetchInterval: Duration.seconds(0),
-        providerHealthRefreshInterval: Duration.minutes(4),
       },
     });
   });

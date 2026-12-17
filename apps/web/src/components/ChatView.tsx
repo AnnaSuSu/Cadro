@@ -61,10 +61,16 @@ import type { UsageLimitSourceSnapshots } from "@cadro/contracts";
 import { freshSessionBannerItem } from "./chat/ComposerFreshSession";
 import { heldComposerSendBannerItem } from "./chat/ComposerHeldSendBanner";
 import { armFreshSession, disarmFreshSession, useFreshSessionArmed } from "./chat/freshSessionArms";
-import { cancelHeldComposerSend, useComposerSendHeld } from "./chat/preparingComposerImages";
+import {
+  cancelHeldComposerSend,
+  countPreparingComposerImages,
+  useComposerSendHeld,
+} from "./chat/preparingComposerImages";
 import { useUsageLimitsPanel } from "./chat/useUsageLimitsPanel";
 import { useWorktreeSetup } from "./chat/useWorktreeSetup";
 import { useChatShortcuts } from "./chat/useChatShortcuts";
+import { canMoveThreadWorkspaceAtom } from "../state/threadWorkspace";
+import { MissingWorkspaceWarning } from "./chat/ThreadWorkspaceDialog";
 import { ChatBannerLane } from "./chat/ChatBannerLane";
 import * as Schema from "effect/Schema";
 import {
@@ -72,6 +78,7 @@ import {
   AuthSourceControlWriteScope,
   AuthPreviewOperateScope,
   AuthTerminalOperateScope,
+  missingWorkspacePath,
   type AssistantCitation,
   type ResponseContextRecord,
   type ChatFileAttachment,
@@ -176,6 +183,7 @@ import { useTheme } from "../hooks/useTheme";
 import { copyThreadReference } from "../lib/copyThreadReference";
 import { subscribeSnapShotComposerFocus } from "../lib/desktopSnapShot";
 import { useMediaQuery } from "../hooks/useMediaQuery";
+import { useWorkspaceTilingStore } from "../workspaceTilingStore";
 import { FileMetadataThreadProvider } from "../hooks/FileMetadataThreadProvider";
 import { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "../rightPanelLayout";
 import { PopoverCreateHandle } from "./ui/popover";
@@ -194,7 +202,6 @@ import {
 } from "./preview/ThreadPreviewMiniPlayer";
 import { createChatCanvasStore, resolveChatCanvasModel } from "./chat/canvasStore";
 import { usePreviewSession } from "./preview/usePreviewSession";
-import { getConfiguredPreviewUrls } from "./preview/previewEmptyStateLogic";
 
 import {
   previewMiniPlayerSourceKey,
@@ -204,13 +211,13 @@ import {
 import { threadPullRequestPanelTarget } from "./pullRequest/pullRequestDetail.logic";
 import { LinkPullRequestDialogHost } from "./pullRequest/LinkPullRequestDialog";
 import { GuestPendingMessages } from "./chat/GuestShareControls";
-import { useDeviceState } from "~/state/device";
 import { BranchToolbar, type BranchToolbarHandle } from "./BranchToolbar";
 import { ComposerContextPermissions } from "./ComposerContextPermissions";
 import { makeWorkspaceFileDropHandlers } from "./chat/workspaceFileDrop";
 import { isEditableFocused } from "../lib/editableFocus";
-import { DEFAULT_RESOLVED_KEYBINDINGS } from "@cadro/shared/keybindings";
-import { shortcutLabelForCommand } from "../keybindings";
+import { hasPresentedActiveVoiceInput } from "../speech/voiceInputSession";
+import { DEFAULT_RESOLVED_KEYBINDINGS, isMacPlatform } from "@cadro/shared/keybindings";
+import { effectiveShortcutsForCommand, shortcutLabelForCommand } from "../keybindings";
 import { cn } from "~/lib/utils";
 import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "~/workspaceTitlebar";
 import { toastManager } from "./ui/toast";
@@ -262,7 +269,8 @@ import { type TerminalContextDraft } from "../lib/terminalContext";
 import { collectInlineContextIds } from "../lib/composerContextReferences";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { useKnownTerminalSessions, useThreadRunningTerminalIds } from "../state/terminalSessions";
-import { useEnvironmentQueryRefresh } from "../state/query";
+import { useEnvironmentQuery, useEnvironmentQueryRefresh } from "../state/query";
+import { filesystemEnvironment } from "../state/filesystem";
 import { revisionedQuery } from "../state/revisionedQuery";
 import { useEnvironmentScope } from "~/state/session";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "../state/server";
@@ -298,6 +306,7 @@ import { useEnvironmentShellHasSnapshot } from "../state/shell";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
 import { DraftHeroHeadline } from "./chat/DraftHeroHeadline";
 import { ExpandedImageDialogHost, openExpandedImagePreview } from "./chat/ExpandedImageDialog";
+import { pendingDraftWork } from "./chat/pendingDraftWork";
 import {
   BranchRestoreConfirmHost,
   DeviceSetupDialogHost,
@@ -747,6 +756,7 @@ export default function ChatView(props: ChatViewProps) {
   }, [isWorkspaceFileDragActive]);
   const prefersPlanSidebarSheet = useMediaQuery(RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY);
   const isMobileViewport = useMediaQuery("max-sm");
+  const workspaceTilingAvailable = useMediaQuery("md");
   // Focusing the composer without a tap raises the on-screen keyboard on touch devices.
   const isCoarsePointer = useMediaQuery({ pointer: "coarse" });
   const [workspaceLayoutElement, setWorkspaceLayoutElement] = useState<HTMLDivElement | null>(null);
@@ -966,11 +976,11 @@ export default function ChatView(props: ChatViewProps) {
       return {
         title,
         open: (): void => {
+          const routeRef = resolveThreadOpenRoute(parentSubagentThreadRef, parentSubagentThread);
+          if (!routeRef) return;
           void navigate({
             to: "/$environmentId/$threadId",
-            params: buildThreadRouteParams(
-              resolveThreadOpenRoute(parentSubagentThreadRef, parentSubagentThread),
-            ),
+            params: buildThreadRouteParams(routeRef),
           });
         },
       };
@@ -1202,6 +1212,43 @@ export default function ChatView(props: ChatViewProps) {
       ? scopeProjectRef(activeThreadEnvironmentId, activeThreadProjectId)
       : null;
   const activeProject = useProject(activeProjectRef);
+  const canMoveWorkspace = useAtomValue(canMoveThreadWorkspaceAtom(environmentId));
+  const workspacePath = activeThread?.worktreePath ?? activeProject?.workspaceRoot;
+  const missingPath = missingWorkspacePath(serverRuntime?.lastError);
+  const workspaceErrorMatchesCurrentPath =
+    isServerThread && workspacePath !== undefined && missingPath === workspacePath;
+  const workspaceRecovery = useEnvironmentQuery(
+    workspaceErrorMatchesCurrentPath
+      ? filesystemEnvironment.workspaceRecovery({
+          environmentId,
+          input: {
+            path: workspacePath,
+            failureKey: serverRuntime?.lastErrorSource ?? activeLatestRun?.runId ?? routeThreadKey,
+          },
+        })
+      : null,
+  );
+  const workspaceFolderRestored = workspaceRecovery.data?.entries[0]?.kind === "directory";
+  const missingWorkspace =
+    workspaceErrorMatchesCurrentPath &&
+    // A failed check, such as on a connection without filesystem read, must not block sending.
+    workspaceRecovery.error === null &&
+    !workspaceFolderRestored
+      ? {
+          path: workspacePath,
+          changeProject: !activeThread?.worktreePath && activeProject?.isScratch !== true,
+          canMove:
+            canMoveWorkspace &&
+            canOperateThread &&
+            activeThreadShell?.archivedAt === null &&
+            activeThreadShell.lineage.relationshipToParent !== "subagent",
+        }
+      : null;
+  const workspaceErrorHandled =
+    missingWorkspace !== null ||
+    (missingPath !== undefined &&
+      workspacePath !== undefined &&
+      (workspaceFolderRestored || missingPath !== workspacePath));
   const activeProjectSettings = resolveProjectSettings(
     settings,
     activeProject?.id ?? null,
@@ -1259,7 +1306,6 @@ export default function ChatView(props: ChatViewProps) {
     });
   };
   const handleFilePendingChangeStable = useStableCallback(handleFilePendingChange);
-  const configuredPreviewUrls = getConfiguredPreviewUrls(activeProjectScripts);
 
   // oxlint-disable-next-line cadro/no-unreasoned-state-sync -- drops file surfaces from the right panel store once bootstrap shows the thread has no workspace
   useEffect(() => {
@@ -2103,9 +2149,6 @@ export default function ChatView(props: ChatViewProps) {
   const linkedItemsSurfaceAvailable =
     pullRequestsSurfaceAvailable ||
     (isServerThread && (activeThreadShell?.issues?.length ?? 0) > 0);
-  const { state: deviceState, loaded: deviceStateLoaded } = useDeviceState(
-    activeThreadRef?.environmentId ?? null,
-  );
   // The thread's own change request, placed against the project it belongs to. Without a
   // project there is nothing to resolve it against, so the caller falls back to the browser.
   const activeProjectRepository = sourceControlClients.repositorySelector(
@@ -2350,8 +2393,14 @@ export default function ChatView(props: ChatViewProps) {
     pendingServerThreadBranchEntry?.threadId === activeThread?.id
       ? pendingServerThreadBranchEntry
       : null;
+  // Read here so the compiler caches the setter on the id alone: activeThreadId sits behind hook calls and the
+  // thread object changes with every update, either of which rebuilds the details panel and overlay hosts.
+  // The closure, not a stable wrapper: a checkout resolving after a thread switch must write its own thread.
+  const pendingBranchThreadId = activeThread?.id ?? null;
   const setPendingServerThreadBranch = (branch: string | null) => {
-    if (activeThread) setPendingServerThreadBranchEntry({ threadId: activeThread.id, branch });
+    if (pendingBranchThreadId !== null) {
+      setPendingServerThreadBranchEntry({ threadId: pendingBranchThreadId, branch });
+    }
   };
   const envMode: DraftThreadEnvMode = canOverrideServerThreadEnvMode
     ? (pendingServerThreadEnvMode ?? draftThread?.envMode ?? derivedEnvMode)
@@ -2530,8 +2579,7 @@ export default function ChatView(props: ChatViewProps) {
     activeProject,
     activeRightPanelSurface,
     activePreviewState,
-    deviceState,
-    deviceStateLoaded,
+    serverSettings: serverConfig?.settings ?? null,
     pullRequestPanelTarget,
     threadPanelPresentation,
     isServerThread,
@@ -2639,7 +2687,7 @@ export default function ChatView(props: ChatViewProps) {
     activeEnvironmentUnavailable ||
     pendingApprovals.length > 0 ||
     pendingUserInputs.length > 0;
-  const compactDisabled = compactThreadUnavailable;
+  const compactDisabled = compactThreadUnavailable || missingWorkspace !== null;
   const freshSessionAvailable =
     activeMessageCount > 0 && serverConfig?.environment.capabilities.freshContext === true;
   const freshSessionArmed = useFreshSessionArmed(routeThreadKey);
@@ -2849,6 +2897,25 @@ export default function ChatView(props: ChatViewProps) {
     setTerminalUiLaunchContext(null);
   }
 
+  const pendingWorkspacePaneAction = useWorkspaceTilingStore((state) =>
+    !embedded &&
+    !backgroundThread &&
+    activeThreadRef !== null &&
+    state.paneAction?.threadRef.environmentId === activeThreadRef.environmentId &&
+    state.paneAction.threadRef.threadId === activeThreadRef.threadId
+      ? state.paneAction
+      : null,
+  );
+  // oxlint-disable-next-line cadro/no-unreasoned-state-sync -- delivers a pane's tool action once its full chat and project have mounted
+  useEffect(() => {
+    if (!pendingWorkspacePaneAction || activeProject === null) return;
+    const action = useWorkspaceTilingStore
+      .getState()
+      .takePaneAction(pendingWorkspacePaneAction.threadRef);
+    if (action?.kind === "diff") onOpenToolDiffStable(action.target);
+    if (action?.kind === "shell") runShellCommandStable(action.command);
+  }, [activeProject, onOpenToolDiffStable, pendingWorkspacePaneAction, runShellCommandStable]);
+
   const getShortcutContext = (eventTarget: EventTarget | null = document.activeElement) => ({
     terminalFocus: getTerminalFocusOwner() !== null,
     terminalOpen: Boolean(terminalUiState.terminalOpen),
@@ -2862,11 +2929,14 @@ export default function ChatView(props: ChatViewProps) {
       isInSideChatPane(document.activeElement) === embedded,
     draftThreadRoute: routeKind === "draft",
     turnRunning: phase === "running" || phase === "connecting",
-    // A queued-message edit or a question's answer owns the composer even when its text is empty.
+    // A queued-message edit, question answer, active dictation, or resolving attachment owns the composer.
     composerEmpty:
       !queuedRunEdit.isEditing &&
       pendingUserInputs.length === 0 &&
       !composerHasNonPromptContent &&
+      countPreparingComposerImages(composerDraftTargetKey) === 0 &&
+      !pendingDraftWork.has(composerDraftTargetKey) &&
+      !(composerRef.current?.isVoiceInputActive() ?? false) &&
       promptRef.current.trim().length === 0,
     composerRequiresModifier: composerRequiresModifier(settings.sendShortcut, promptRef.current),
     isWeb: !isElectron,
@@ -2920,8 +2990,24 @@ export default function ChatView(props: ChatViewProps) {
         const next = logicalProjectEnvironments[(index + 1) % logicalProjectEnvironments.length];
         if (next) onEnvironmentChangeStable(next.environmentId);
       },
-      "thread.steerQueuedMessage": ({ event }) =>
-        routeKind !== "draft" && queuedRunsControlRef.current?.steerNext(event.repeat) === true,
+      "thread.steerQueuedMessage": ({ event }) => {
+        if (event.isComposing || event.keyCode === 229) return false;
+        // Frozen dictation blurs the editor; Ctrl+Enter still belongs to it on Windows/Linux.
+        if (
+          (composerRef.current?.isVoiceInputActive() || hasPresentedActiveVoiceInput()) &&
+          event.key === "Enter" &&
+          event.ctrlKey &&
+          !event.metaKey &&
+          !event.shiftKey &&
+          !event.altKey &&
+          !isMacPlatform(navigator.platform)
+        ) {
+          return false;
+        }
+        return (
+          routeKind !== "draft" && queuedRunsControlRef.current?.steerNext(event.repeat) === true
+        );
+      },
       "thread.editQueuedMessage": ({ event }) =>
         routeKind !== "draft" &&
         composerRef.current?.isCaretAtStart() === true &&
@@ -3074,7 +3160,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThread,
     resumableRunId,
     hasHeldQueuedRuns,
-    canResume,
+    canResume: canResume && missingWorkspace === null,
     isSendBusy,
     isRevertingCheckpoint,
     threadDetailLoading,
@@ -3089,6 +3175,7 @@ export default function ChatView(props: ChatViewProps) {
   });
   const { onSend, captureDetachedSend } = useComposerSend({
     environmentId,
+    workspaceMissing: missingWorkspace !== null,
     routeThreadKey,
     currentRouteThreadKeyRef,
     draftId,
@@ -3211,16 +3298,88 @@ export default function ChatView(props: ChatViewProps) {
     if (hasNewMessage && timelineLiveFollowEnabled) scrollToEnd(true);
   }, [routeThreadKey, pendingGuestMessageKey, timelineLiveFollowEnabled, scrollToEnd]);
   const onExpandTimelineImage = (preview: ExpandedImagePreview) => {
-    openExpandedImagePreview(routeThreadKey, preview);
+    openExpandedImagePreview(routeThreadKey, preview, true);
   };
   const onExpandTimelineImageStable = useStableCallback(onExpandTimelineImage);
+  const onExpandDraftImage = useStableCallback((preview: ExpandedImagePreview) => {
+    openExpandedImagePreview(routeThreadKey, preview);
+  });
+  const canAttachPreviewFile =
+    canOperateThread &&
+    supportsAttachmentUploads &&
+    !isProviderSubagent &&
+    activeThreadRef !== null;
+  const onAttachPreviewFile = useStableCallback(async (readFile: () => Promise<File>) => {
+    const draftKey = composerRef.current?.getAttachmentTargetKey();
+    if (!canAttachPreviewFile || draftKey === undefined) return;
+    // Claims the clicked draft so it cannot be sent or stashed while the file is read.
+    pendingDraftWork.begin(draftKey);
+    const attach = async () => {
+      const file = await readFile();
+      if (
+        currentRouteThreadKeyRef.current !== routeThreadKey ||
+        composerRef.current?.getAttachmentTargetKey() !== draftKey ||
+        !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+      )
+        return;
+      const staging = composerRef.current?.attachFilesToThread(routeThreadRef, [file], {
+        focus: false,
+      });
+      if (staging) {
+        await staging;
+        return;
+      }
+      toastManager.add({
+        type: "error",
+        title: gt("Unable to add to chat"),
+        description: gt("The chat isn't ready to accept input right now."),
+      });
+    };
+    // A .finally() call, since the React Compiler cannot compile try/finally.
+    await attach()
+      .catch((error: unknown) => {
+        if (
+          currentRouteThreadKeyRef.current !== routeThreadKey ||
+          composerRef.current?.getAttachmentTargetKey() !== draftKey
+        )
+          return;
+        toastManager.add({
+          type: "error",
+          title: gt("Unable to add to chat"),
+          description: thrownErrorMessage(error, m) ?? gt("The attachment is unavailable."),
+        });
+      })
+      .finally(() => pendingDraftWork.end(draftKey));
+  });
+  const steerShortcuts = effectiveShortcutsForCommand(keybindings, "thread.steerQueuedMessage", {
+    context: { terminalFocus: false },
+  });
+  const firstSteerShortcut = steerShortcuts[0];
+  const firstIsDefault =
+    firstSteerShortcut?.key === "enter" &&
+    firstSteerShortcut.modKey &&
+    firstSteerShortcut.shiftKey &&
+    !firstSteerShortcut.altKey &&
+    !firstSteerShortcut.ctrlKey &&
+    !firstSteerShortcut.metaKey;
+  const steerShortcut =
+    (firstIsDefault
+      ? steerShortcuts.find(
+          (shortcut) =>
+            shortcut.key === "enter" &&
+            shortcut.ctrlKey &&
+            !shortcut.metaKey &&
+            !shortcut.shiftKey &&
+            !shortcut.altKey,
+        )
+      : undefined) ??
+    firstSteerShortcut ??
+    null;
   const queuedRunsControl =
     isServerThread && activeThread ? (
       <QueuedRunsControl
         ref={queuedRunsControlRef}
-        steerShortcutLabel={shortcutLabelForCommand(keybindings, "thread.steerQueuedMessage", {
-          context: { terminalFocus: false },
-        })}
+        steerShortcut={steerShortcut}
         editShortcutLabel={shortcutLabelForCommand(keybindings, "thread.editQueuedMessage", {
           context: { composerFocus: true },
         })}
@@ -3228,6 +3387,7 @@ export default function ChatView(props: ChatViewProps) {
         threadId={activeThread.id}
         optimisticMessages={optimisticUserMessages}
         editingRunId={queuedRunEdit.editingRunId}
+        workspaceMissing={missingWorkspace !== null}
         editBlockedReason={queuedRunEditBlockedReason(
           { openQuestionCount: pendingUserInputs.length },
           messages,
@@ -3236,7 +3396,7 @@ export default function ChatView(props: ChatViewProps) {
         onCancelEdit={queuedRunEdit.cancelEdit}
         timestampFormat={timestampFormat}
         onOpenThread={onOpenRelatedThreadStable}
-        onImageExpand={onExpandTimelineImageStable}
+        onImageExpand={onExpandDraftImage}
       />
     ) : null;
   const resendAfterWorkLocally = () => {
@@ -3394,7 +3554,7 @@ export default function ChatView(props: ChatViewProps) {
       visible={rightPanelOpen}
       composerDraftTarget={composerDraftTarget}
       keybindings={keybindings}
-      configuredPreviewUrls={configuredPreviewUrls}
+      previewScripts={activeProject ? activeProjectScripts : undefined}
       workspaceMutationId={workspaceMutationId}
       workspaceRevision={workspaceRevision.revision}
       getShortcutContext={getShortcutContextStable}
@@ -3435,6 +3595,7 @@ export default function ChatView(props: ChatViewProps) {
         availableEditors,
         pendingSurfaceIds: pendingFileSurfaceIds,
         onOpenFile: openFileSurfaceStable,
+        onAttachFile: canAttachPreviewFile ? onAttachPreviewFile : undefined,
         onPendingChange: handleFilePendingChangeStable,
       }}
     />
@@ -3457,6 +3618,9 @@ export default function ChatView(props: ChatViewProps) {
   const panelToggleControls = (
     <PanelLayoutControls
       {...panelToggleControlProps}
+      {...(!embedded && workspaceTilingAvailable && isServerThread
+        ? { workspaceThread: activeThreadRef }
+        : {})}
       showThreadPanelControl={!inlineRightPanelOwnsTitleBar}
     />
   );
@@ -3478,17 +3642,21 @@ export default function ChatView(props: ChatViewProps) {
     addFolders: addDroppedFoldersToComposer,
   });
 
+  // The details fragment's compiler cache depends on these values instead of the whole thread.
+  const {
+    environmentId: detailsEnvironmentId,
+    id: detailsThreadId,
+    projectId: detailsProjectId,
+    worktreePath: detailsWorktreePath,
+  } = activeThread;
+
   const content = (
     <div
       ref={setWorkspaceLayoutElement}
       className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background"
     >
       {embedded ? null : (
-        <DeviceSetupDialogHost
-          threadKey={activeThreadKey}
-          threadRef={activeThreadRef}
-          state={deviceState}
-        />
+        <DeviceSetupDialogHost threadKey={activeThreadKey} threadRef={activeThreadRef} />
       )}
       {rightPanelControlsAtRoot && !embedded ? panelLayoutControls : null}
       <div
@@ -3577,7 +3745,11 @@ export default function ChatView(props: ChatViewProps) {
               providerStatusDismissalKey={providerStatusDismissalKey}
               onOpenProviderSetup={openProviderSetupStable}
               threadId={activeThread.id}
-              threadError={timelineThreadError}
+              threadError={
+                workspaceErrorHandled && threadErrorIsServerRuntimeError
+                  ? null
+                  : timelineThreadError
+              }
               threadErrorClass={
                 threadErrorIsServerRuntimeError ? (serverRuntime?.lastErrorClass ?? null) : null
               }
@@ -3756,6 +3928,14 @@ export default function ChatView(props: ChatViewProps) {
                   ) : null}
                   <div ref={draftHeroComposerAnchorRef} className="relative z-10">
                     {hasQueuedTurns ? queuedRunsControl : null}
+                    {missingWorkspace !== null && activeThreadRef !== null ? (
+                      <MissingWorkspaceWarning
+                        thread={activeThreadRef}
+                        {...missingWorkspace}
+                        checking={workspaceRecovery.isPending}
+                        onCheck={workspaceRecovery.refresh}
+                      />
+                    ) : null}
                     <ChildThreadApprovals threadRef={activeThreadRef} />
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
@@ -3828,20 +4008,22 @@ export default function ChatView(props: ChatViewProps) {
                                   queuedRunEdit.isSaving ||
                                   isResuming
                                 }
-                                canResume={canResume}
+                                canResume={canResume && missingWorkspace === null}
                                 isRevertingCheckpoint={isRevertingCheckpoint}
                                 sendDisabledReason={
                                   !canOperateThread
                                     ? gt("This connection cannot change threads.")
-                                    : isEnvironmentChanging
-                                      ? gt("Preparing machine")
-                                      : isRevertingCheckpoint
-                                        ? gt("Rewinding conversation")
-                                        : threadDetailLoading
-                                          ? gt("Messages loading")
-                                          : worktreeSetupBlocksSend
-                                            ? gt("Preparing worktree")
-                                            : projectCloneSendBlockReason
+                                    : missingWorkspace !== null && !queuedRunEdit.isEditing
+                                      ? gt("Workspace folder missing")
+                                      : isEnvironmentChanging
+                                        ? gt("Preparing machine")
+                                        : isRevertingCheckpoint
+                                          ? gt("Rewinding conversation")
+                                          : threadDetailLoading
+                                            ? gt("Messages loading")
+                                            : worktreeSetupBlocksSend
+                                              ? gt("Preparing worktree")
+                                              : projectCloneSendBlockReason
                                 }
                                 isPreparingWorktree={isPreparingWorktree && !sendQueuesBehindSetup}
                                 bannerItems={
@@ -3935,7 +4117,7 @@ export default function ChatView(props: ChatViewProps) {
                                 focusComposer={focusComposerStable}
                                 scheduleComposerFocus={scheduleComposerFocusStable}
                                 setThreadError={setThreadError}
-                                onExpandImage={onExpandTimelineImageStable}
+                                onExpandImage={onExpandDraftImage}
                                 onFileOpen={openFileAttachmentStable}
                                 editingQueuedAttachments={queuedRunEdit.editingAttachments}
                                 removedEditingQueuedAttachments={
@@ -4062,10 +4244,10 @@ export default function ChatView(props: ChatViewProps) {
                   anchor={threadPanelPopoverAnchorRef}
                   handle={threadPanelPopoverHandle}
                   forceNewWorktree={multipleModelSelections !== null}
-                  environmentId={activeThread.environmentId}
-                  threadId={activeThread.id}
-                  projectId={activeThread.projectId}
-                  worktreePath={activeThread.worktreePath}
+                  environmentId={detailsEnvironmentId}
+                  threadId={detailsThreadId}
+                  projectId={detailsProjectId}
+                  worktreePath={detailsWorktreePath}
                   isServerThread={isServerThread}
                   {...(draftId ? { draftId } : {})}
                   composerDraftTarget={composerDraftTarget}
@@ -4134,8 +4316,8 @@ export default function ChatView(props: ChatViewProps) {
 
                 <PullRequestThreadDialogHost
                   threadKey={activeThreadKey}
-                  environmentId={activeThread.environmentId}
-                  threadId={activeThread.id}
+                  environmentId={detailsEnvironmentId}
+                  threadId={detailsThreadId}
                   cwd={activeProject?.workspaceRoot ?? null}
                   onPrepared={handlePreparedPullRequestThreadStable}
                 />
@@ -4236,7 +4418,10 @@ export default function ChatView(props: ChatViewProps) {
       />
       {embedded ? null : <LinkPullRequestDialogHost />}
       <ThreadVisitWatermark threadRef={routeThreadRef} />
-      <ExpandedImageDialogHost threadKey={routeThreadKey} />
+      <ExpandedImageDialogHost
+        threadKey={routeThreadKey}
+        onAttachFile={canAttachPreviewFile ? onAttachPreviewFile : undefined}
+      />
     </div>
   );
   return (

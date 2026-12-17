@@ -1,14 +1,15 @@
 # Antigravity
 
-T3 Code runs Google's official Antigravity ACP agent on your selected environment.
-T3 manages its own CLI installation and sign-in, separate from your terminal or IDE. Google controls
+Cadro runs Google's official Antigravity ACP agent on your selected environment.
+Cadro keeps a separate sign-in for each provider instance. Google controls
 which models and account access are available through this agent.
 
 ## Set up Antigravity
 
 On web or desktop, open **Settings > Providers**, choose the environment that runs
-your project, and enable Antigravity. Install its runtime there, then choose
-**Sign in** and complete the browser sign-in. Wait for T3 Code to confirm
+your project, and enable Antigravity. If a compatible `agy` is on the environment’s `PATH`,
+it is ready to use. Otherwise, install the managed runtime there.
+Choose **Sign in** and complete the browser sign-in. Wait for Cadro to confirm
 account access and load models before starting a thread. Once the runtime is installed,
 you can also sign in from **Settings > Providers** in the mobile app.
 
@@ -23,7 +24,7 @@ page's full address, into the code field in the client where you started sign-in
 This works the same from any device.
 
 The code is temporary. Paste it only into the setup field. The page alone does not
-confirm account access; wait for T3 Code's confirmation.
+confirm account access; wait for Cadro's confirmation.
 
 ### Other sign-in methods
 
@@ -48,26 +49,22 @@ Managed installation supports Apple Silicon and Intel macOS, Linux x64 or ARM64
 with glibc or musl, and Windows x64 or ARM64. Allow at least 1.25 GiB of free disk
 space for downloading and staging an update.
 
-### Use a manual installation
+### Choose a runtime
 
-Install [Antigravity CLI](https://antigravity.google/docs/getting-started) on the environment.
-Set **Binary path** to its `agy` executable and update it yourself.
-Leave the field blank to use the managed runtime, or a compatible executable on
-`PATH` if no managed runtime is installed.
+With **Binary path** empty, Cadro prefers a compatible `agy` on the environment’s `PATH`
+and falls back to the managed runtime. To pin an executable, set **Binary path** to its full path.
+You can install the [Antigravity CLI](https://antigravity.google/docs/getting-started) yourself.
 
-## Update the managed runtime
+### Update Antigravity
 
-In web or desktop provider settings, choose **Update Antigravity** when an update
-is available. T3 checks Google's CLI release channel while provider update checks
-are enabled. Installing or reinstalling also checks that channel. Updates keep
-your profile and existing runtime available if the new release fails validation.
+Cadro requires Antigravity 1.5.1 or newer. Version 1.5.22 or newer adds quota reporting.
+Use **Update** in the sidebar or provider settings for managed installations and writable
+standalone installations at `~/.local/bin/agy` or `%LOCALAPPDATA%\agy\bin\agy.exe`.
+Cadro uses `agy update` for these standalone installations. For package-managed installations,
+wrappers, read-only executables and pinned paths, use the installer that owns the executable.
 
-T3 needs Antigravity 1.5 or newer and recommends 1.5.12 or newer. Sessions do not
-start on an older runtime: update the managed runtime here, or update the executable
-a custom binary path or `PATH` points at. You may need to sign in again after
-updating from a runtime older than 1.5. Threads already running finish with their
-original runtime; new sessions use the updated release. Custom binary paths keep
-using the executable you selected.
+Running managed sessions finish on their original version. New sessions use the updated release.
+If validation fails, the previous managed runtime and your profile stay available.
 
 ## Models and threads
 
@@ -87,16 +84,20 @@ Questions with fixed choices still need one of the offered answers, even in
 
 On web and desktop, [Edit from here](./composer.md#edit-an-earlier-prompt) works with
 Antigravity. Antigravity cannot rewind its own conversation, so the next turn
-starts a fresh Antigravity session and T3 Code sends it the kept conversation,
+starts a fresh Antigravity session and Cadro sends it the kept conversation,
 without the turns you removed.
 
 Use `/compact` to summarize a long conversation when your Antigravity runtime
 offers that command. If it is unavailable, update Antigravity in provider settings
 or send `/clear` when you need a fresh context.
 
-### Skills and attachments
+### MCP servers, skills and attachments
 
-Put project skills in `.agents/skills`. T3 Code also reads `.gemini/skills` and the
+Antigravity loads the servers in `~/.gemini/config/mcp_config.json`. A new session, including
+a delegate’s session, waits up to five seconds for their tools before the first prompt.
+When that file lists servers, Cadro uses another available provider for titles and commit messages.
+
+Put project skills in `.agents/skills`. Cadro also reads `.gemini/skills` and the
 legacy `.agent/skills` directory. Among these project locations, the first copy
 wins in this order: `.gemini/skills`, `.agents/skills`, `.agent/skills`. See
 [commands and skills](./composer.md#commands-and-skills) for invoking them.
@@ -104,7 +105,7 @@ wins in this order: `.gemini/skills`, `.agents/skills`, `.agent/skills`. See
 Skills for every project go in `~/.gemini/config/skills` or
 `~/.gemini/antigravity-cli/skills`. Antigravity does not read `~/.agents/skills`
 on its own; to share a folder like that one, list it in `~/.gemini/config/skills.json`
-(or a project's `.agents/skills.json`), and T3 Code shows the skills it declares,
+(or a project's `.agents/skills.json`), and Cadro shows the skills it declares,
 honoring `inherits`, `include_only`, and `exclude`.
 
 Antigravity receives images and audio directly, and reads PDFs and text files as
@@ -150,13 +151,13 @@ objective. Antigravity keeps working until it completes the goal or you cancel i
 
 Use Stop to interrupt a running goal, then ask Antigravity to stop pursuing it
 before starting more work. Ordinary follow-ups wait until the running turn ends.
-T3 does not support Antigravity goal status, pause, resume, or clear commands.
+Cadro does not support Antigravity goal status, pause, resume, or clear commands.
 
 ## Check access and troubleshoot
 
-Open **Usage > Limits** to see the remaining Gemini and shared Claude/GPT allowances
-for Google sign-ins. Each group has separate five-hour and weekly limits and reset
-times. Limits refresh with provider status and include usage outside T3 Code.
+With a Google sign-in and Antigravity 1.5.22 or newer, **Usage > Limits** shows the Gemini and
+shared Claude/GPT allowances from `agy usage`. Each group reports its five-hour and weekly
+windows and reset times. **Usage** also shows tokens and costs from local conversation history.
 
 A server restart keeps your Google sign-in. The provider shows the saved account
 until a session, a refresh, or a sign-out reports something new.

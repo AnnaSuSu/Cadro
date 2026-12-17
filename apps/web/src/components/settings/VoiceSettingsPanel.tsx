@@ -30,8 +30,6 @@ import {
   type SpeechModelUnloadTimeout,
   type VoiceShortcutMode,
 } from "@cadro/contracts";
-import { createModelSelection, pickModelSelection } from "@cadro/shared/model";
-import { resolveSpeechPostProcessingModelSelection } from "@cadro/shared/serverSettings";
 import {
   cloudSpeechLanguages,
   recommendSpeechModels,
@@ -80,11 +78,6 @@ import {
 } from "../../speech/voiceConsent";
 import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
 import { runEnvironmentSpeech } from "../../speech/runEnvironmentSpeech";
-import {
-  getTextGenerationModelOptionsByInstance,
-  resolveAppModelSelectionState,
-} from "../../modelSelection";
-import { useTextGenerationTargets } from "../../textGenerators";
 import { useEnvironmentProviders, useEnvironments } from "../../state/environments";
 import { useEnvironmentScope } from "../../state/session";
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
@@ -94,10 +87,8 @@ import {
   useVoiceTranscriptionDestination,
 } from "../../speech/useEnvironmentSpeechInput";
 import { ComposerSpeechRecordingPill } from "../chat/ComposerSpeechButton";
-import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { ProviderPackageIcon } from "../chat/ProviderPackageIcon";
-import { TraitsPicker } from "../chat/TraitsPicker";
 import { VoiceInputSetup } from "../chat/VoiceInputSetup";
 import { Badge } from "../ui/badge";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -131,13 +122,18 @@ import { Textarea } from "../ui/textarea";
 import { toastManager } from "../ui/toast";
 import { MicrophoneOrderList } from "./MicrophoneOrderList";
 import { MicrophoneTest } from "./MicrophoneTest";
+import {
+  CleanupApiConfiguration,
+  CleanupApiIcon,
+  cleanupApiChoices,
+  type CleanupApiChoice,
+} from "./CleanupApiConfiguration";
 import { CloudVoiceConfiguration } from "./CloudVoiceConfiguration";
 import { ModelBenchmarks, orderSpeechLanguages } from "./SpeechModelComparison";
 import { languageLabel, SpeechLanguageSelect } from "./SpeechLanguageSelect";
 import { filterSpeechModels, type SpeechModelSort } from "./speechModelBrowser";
 import { AdvancedSettings } from "./AdvancedSettings";
 import {
-  SETTINGS_PICKER_TRIGGER_CLASSNAME,
   SettingsPageContainer,
   SettingsRow,
   SettingsSearchTarget,
@@ -145,7 +141,6 @@ import {
 } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
-import { useScopedModelDisabledReason } from "./useScopedModelAvailability";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
 
 const OFF = "off";
@@ -482,7 +477,9 @@ function DictionaryEditor(props: {
                     if (event.key === "Escape") {
                       event.stopPropagation();
                       // Keep focus in Settings when the input unmounts.
-                      event.currentTarget.closest<HTMLElement>("[data-settings-workspace], [data-app-modal]")?.focus();
+                      event.currentTarget
+                        .closest<HTMLElement>("[data-settings-workspace], [data-app-modal]")
+                        ?.focus();
                       setAliasDraft(null);
                     }
                     if (event.key !== "Enter") return;
@@ -554,131 +551,139 @@ function ProjectDictionaryRow() {
   );
 }
 
-/** Cleanup runs on the draft's environment, so its model is an environment setting there. */
+/** Dedicated pure-API cleanup model row, matching how cloud voice transcription configures keys. */
 function CleanupModelRow() {
   const setting = useSearchableSetting();
   const gt = useGT();
+  const messages = useMessages();
   const { environment, connectedEnvironments } = useSettingsScope();
   const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
   const providersByEnvironment = useEnvironmentProviders();
+  const [configuring, setConfiguring] = useState<CleanupApiChoice | null>(null);
   const providers =
     (environment?.serverConfig
       ? providersByEnvironment.get(environment.environmentId)
       : undefined) ?? EMPTY_SERVER_PROVIDERS;
-  const targets = useTextGenerationTargets({
-    environmentId: environment?.environmentId ?? null,
-    settings,
-    providers: providers.filter((provider) => provider.supportsTextGeneration !== false),
-    projectId: null,
-    selections: [
-      settings.speechPostProcessingModelSelection,
-      settings.textGenerationModelSelection,
-    ],
-  });
-  const textGenerationProviders = targets.providers;
-  const instanceEntries = targets.entries;
-  const hasProvider = instanceEntries.some((entry) => entry.enabled && entry.isAvailable);
-  const dedicated = settings.speechPostProcessingModelSelection !== null;
-  const selection = resolveAppModelSelectionState(
-    {
-      ...settings,
-      textGenerationModelSelection: resolveSpeechPostProcessingModelSelection(
-        settings,
-        textGenerationProviders,
-      ),
-    },
-    textGenerationProviders,
-  );
-  const modelOptionsByInstance = getTextGenerationModelOptionsByInstance(
-    settings,
-    textGenerationProviders,
-    selection.instanceId,
-    selection.model,
-  );
-  const instanceEntry = instanceEntries.find((entry) => entry.instanceId === selection.instanceId);
-  const modelDisabledReason = useScopedModelDisabledReason(settings, instanceEntries, true);
-  const setModel = (next: ReturnType<typeof createModelSelection>) => {
-    const reason = modelDisabledReason(next.instanceId, next.model);
-    if (reason) {
-      toastManager.add({
-        type: "error",
-        title: gt("Cleanup model not saved"),
-        description: reason,
-      });
-      return;
-    }
-    updateSettings({ speechPostProcessingModelSelection: next });
-  };
+  const choices = cleanupApiChoices(settings, messages);
+  const dedicated = settings.speechPostProcessingModelSelection;
+  const activeChoice =
+    dedicated !== null
+      ? (choices.find((choice) => choice.savedId === dedicated.instanceId) ?? null)
+      : null;
+  const selectValue = activeChoice
+    ? activeChoice.key
+    : dedicated !== null
+      ? `legacy:${dedicated.instanceId}`
+      : "";
+  const manageLabel = activeChoice
+    ? gt("Manage {company} key", { company: activeChoice.label })
+    : null;
+  const canConfigure =
+    environment?.serverConfig != null &&
+    environment.serverConfig.managedPolicy?.limits?.providers?.allowedDrivers === undefined;
+
   return (
-    <SettingsRow
-      serverScoped
-      settingKeys={["speechPostProcessingModelSelection"]}
-      {...setting("speech-post-processing-model")}
-      title={gt("Cleanup model")}
-      description={gt(
-        "Model for transcript cleanup, such as a cheaper or faster one. When disabled, use the text generation model configured for this environment.",
-      )}
-      control={
-        connectedEnvironments.length === 0 ? (
-          <span className="text-sm text-muted-foreground">
-            <T>Connect an environment first.</T>
-          </span>
-        ) : (
-          <div className="flex min-w-0 flex-wrap items-center gap-2 @min-[32rem]/settings-row:justify-end">
-            {dedicated && (!hasProvider || !instanceEntry) ? (
-              <span className="text-sm text-muted-foreground">
-                <T>No text generation providers available.</T>
-              </span>
-            ) : null}
-            {dedicated && hasProvider && instanceEntry ? (
-              <>
-                <ProviderModelPicker
-                  environmentId={environment?.environmentId ?? null}
-                  activeInstanceId={selection.instanceId}
-                  model={selection.model}
-                  lockedProvider={null}
-                  instanceEntries={instanceEntries}
-                  modelOptionsByInstance={modelOptionsByInstance}
-                  triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-                  getModelDisabledReason={modelDisabledReason}
-                  onInstanceModelChange={(instanceId, model) =>
-                    setModel(pickModelSelection(selection, instanceId, model))
-                  }
-                />
-                <TraitsPicker
-                  provider={instanceEntry.driverKind}
-                  models={instanceEntry.models}
-                  model={selection.model}
-                  modelOptions={selection.options ?? []}
-                  allowPromptInjectedEffort={false}
-                  triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-                  onModelOptionsChange={(options) =>
-                    setModel(createModelSelection(selection.instanceId, selection.model, options))
-                  }
-                />
-              </>
-            ) : null}
-            <Switch
-              checked={dedicated}
-              disabled={!dedicated && !hasProvider}
-              onCheckedChange={(checked) =>
-                updateSettings({
-                  speechPostProcessingModelSelection: checked
-                    ? createModelSelection(
-                        settings.textGenerationModelSelection.instanceId,
-                        settings.textGenerationModelSelection.model,
-                        settings.textGenerationModelSelection.options,
-                      )
-                    : null,
-                })
-              }
-              aria-label={gt("Use a separate cleanup model")}
-            />
-          </div>
-        )
-      }
-    />
+    <>
+      <SettingsRow
+        serverScoped
+        settingKeys={["speechPostProcessingModelSelection"]}
+        {...setting("speech-post-processing-model")}
+        title={gt("Cleanup model")}
+        description={gt(
+          "Model for transcript cleanup, such as a cheaper or faster one. When disabled, use the text generation model configured for this environment.",
+        )}
+        control={
+          connectedEnvironments.length === 0 ? (
+            <span className="text-sm text-muted-foreground">
+              <T>Connect an environment first.</T>
+            </span>
+          ) : (
+            <div className="flex w-full min-w-0 items-center gap-1.5 @min-[32rem]/settings-row:w-auto">
+              <Select
+                value={selectValue}
+                disabled={!canConfigure}
+                onValueChange={(value) => {
+                  const chosen = choices.find((choice) => choice.key === value);
+                  if (chosen) setConfiguring(chosen);
+                }}
+              >
+                <SelectTrigger
+                  size="sm"
+                  aria-label={gt("Cleanup model")}
+                  className="min-w-0 @min-[32rem]/settings-row:w-auto @min-[32rem]/settings-row:max-w-72"
+                >
+                  <SelectValue>
+                    <span className="flex min-w-0 items-center gap-2">
+                      {activeChoice ? (
+                        <CleanupApiIcon choice={activeChoice} />
+                      ) : (
+                        <KeyRoundIcon aria-hidden className="size-4 text-muted-foreground" />
+                      )}
+                      <span className="truncate">
+                        {activeChoice && dedicated ? (
+                          <>
+                            {activeChoice.label}
+                            <span className="text-muted-foreground"> · {dedicated.model}</span>
+                          </>
+                        ) : dedicated ? (
+                          dedicated.model
+                        ) : (
+                          gt("API key")
+                        )}
+                      </span>
+                    </span>
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="end" alignItemWithTrigger={false}>
+                  {choices.map((choice) => (
+                    <SelectItem key={choice.key} value={choice.key}>
+                      <span className="flex items-center gap-2">
+                        <CleanupApiIcon choice={choice} />
+                        {choice.label}
+                      </span>
+                    </SelectItem>
+                  ))}
+                  {dedicated !== null && activeChoice === null ? (
+                    <SelectItem value={`legacy:${dedicated.instanceId}`} disabled>
+                      {dedicated.model}
+                    </SelectItem>
+                  ) : null}
+                </SelectPopup>
+              </Select>
+              {activeChoice && canConfigure && manageLabel ? (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        size="icon-sm"
+                        type="button"
+                        variant="ghost"
+                        aria-label={manageLabel}
+                        onClick={() => setConfiguring(activeChoice)}
+                      >
+                        <KeyRoundIcon aria-hidden className="size-4" />
+                      </Button>
+                    }
+                  />
+                  <TooltipPopup>{manageLabel}</TooltipPopup>
+                </Tooltip>
+              ) : null}
+            </div>
+          )
+        }
+      />
+      {configuring && environment ? (
+        <CleanupApiConfiguration
+          key={`${environment.environmentId}:${configuring.key}`}
+          environmentId={environment.environmentId}
+          choice={configuring}
+          active={activeChoice?.key === configuring.key}
+          activeModel={activeChoice?.key === configuring.key ? dedicated?.model : undefined}
+          providers={providers}
+          close={() => setConfiguring(null)}
+        />
+      ) : null}
+    </>
   );
 }
 

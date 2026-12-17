@@ -4,7 +4,6 @@ import { parsePullRequestQuery } from "@cadro/client-runtime/pull-request-query"
 import {
   type EnvironmentId,
   type ProjectId,
-  type PullRequestInvolvement,
   type PullRequestListFilters,
   type PullRequestListResult,
   type PullRequestListState,
@@ -18,7 +17,7 @@ import {
   findProjectForRepository,
   findScopedProject,
   matchesPullRequestFilters,
-  pullRequestDiffStatKey,
+  readPullRequestDiffStat,
   pullRequestEntryKey,
   pullRequestEntryViewer,
   pullRequestEnvironmentSetKey,
@@ -35,7 +34,11 @@ import {
   type PullRequestListOverride,
 } from "./pullRequestList.logic";
 import type { PullRequestExpectedHost } from "./PullRequestListFilters";
-import type { PullRequestListPreferences, PullRequestListSort } from "./pullRequestListPreferences";
+import type {
+  PullRequestListInvolvement,
+  PullRequestListPreferences,
+  PullRequestListSort,
+} from "./pullRequestListPreferences";
 import {
   pullRequestProjectQueries,
   type PullRequestHostAvailability,
@@ -269,7 +272,7 @@ export function usePullRequestDisplayGroups({
   viewers: PullRequestListResult["viewers"];
   sort: PullRequestListSort;
   text: string;
-  involvement: PullRequestInvolvement;
+  involvement: PullRequestListInvolvement;
 }) {
   const [hostsState, setHostsState] = useState<{
     readonly source: MergedPullRequestList | null;
@@ -314,7 +317,8 @@ export function usePullRequestDisplayGroups({
       sort,
       text,
       (entry) =>
-        entry.additions + entry.deletions > 0 || statsByRow.has(pullRequestDiffStatKey(entry)),
+        entry.additions + entry.deletions > 0 ||
+        readPullRequestDiffStat(statsByRow, entry) !== undefined,
       involvement,
     );
   })();

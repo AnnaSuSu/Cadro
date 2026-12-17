@@ -1,4 +1,4 @@
-import type { PullRequestInvolvement, PullRequestListState } from "@cadro/contracts";
+import type { PullRequestListState } from "@cadro/contracts";
 import { T, useGT, useMessages } from "gt-react";
 import { Plug2Icon, SearchIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
@@ -18,6 +18,7 @@ import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { PullRequestCompactFilterMenu } from "./PullRequestCompactFilterMenu";
 import type { PullRequestFilterOption } from "./PullRequestListFilters";
 import { INVOLVEMENT_TABS, resolveFilterOptions, STATE_TABS } from "./pullRequestListOptions";
+import type { PullRequestListInvolvement } from "./pullRequestListPreferences";
 
 function ExpandableSearch({
   searchInput,
@@ -99,11 +100,11 @@ export function PullRequestsColumn({
   refreshing: boolean;
   onRefresh: () => void;
   searchValue: string;
-  involvement: PullRequestInvolvement;
+  involvement: PullRequestListInvolvement;
   state: PullRequestListState;
   host: string | undefined;
   hostMenuOptions: ReadonlyArray<PullRequestFilterOption<string>>;
-  onInvolvement: (involvement: PullRequestInvolvement) => void;
+  onInvolvement: (involvement: PullRequestListInvolvement) => void;
   onState: (state: PullRequestListState) => void;
   onHost: (host: string | undefined) => void;
   searchInput: ReactNode;

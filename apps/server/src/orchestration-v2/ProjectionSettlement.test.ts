@@ -10,7 +10,9 @@ import {
   ProviderInstanceId,
   RunId,
   RuntimeRequestId,
+  ScheduledTaskId,
   ThreadId,
+  TurnItemId,
 } from "@cadro/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -291,4 +293,190 @@ it.effect("sql: historical settlement replays leave threads visible in the activ
     const all = yield* store.getShellSnapshot({ location: "active" });
     assert.equal(all.threads.length, 4);
   }).pipe(Effect.provide(layerSql)),
+);
+
+it.effect(
+  "sql & projection: scheduled task runs advance shell recency to trigger then completion without dismissing link cards",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = yield* createThread("scheduled-recency", {
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const scheduledTaskId = ScheduledTaskId.make("scheduled-task:monitor");
+      const linkAt = DateTime.subtract(now, { hours: 4 });
+      const triggerAt = DateTime.subtract(now, { hours: 2 });
+      const completedAt = DateTime.subtract(now, { hours: 1 });
+      const humanAt = DateTime.subtract(now, { minutes: 30 });
+      const wakeCompletedAt = now;
+
+      const assertBoth = (expectedAt: DateTime.Utc | null, expectsLinkCard: boolean) =>
+        Effect.gen(function* () {
+          const snapshot = yield* store.getShellSnapshot();
+          const sqlShell = snapshot.threads.find((thread) => thread.id === threadId)!;
+          const projection = yield* store.getThreadProjection(threadId);
+          for (const candidate of [
+            sqlShell,
+            ProjectionStore.threadShellFromProjection(projection),
+          ]) {
+            assert.equal(
+              candidate.latestUserAuthoredMessageAt
+                ? DateTime.formatIso(candidate.latestUserAuthoredMessageAt)
+                : null,
+              expectedAt ? DateTime.formatIso(expectedAt) : null,
+            );
+            assert.equal(candidate.pendingRuntimeRequest?.kind === "user_input", expectsLinkCard);
+          }
+        });
+
+      // Waiting link_request card must remain pending across scheduled task triggers.
+      yield* store.apply({
+        id: EventId.make("event:scheduled:link"),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: linkAt,
+        payload: {
+          id: TurnItemId.make("turn-item:scheduled:link"),
+          threadId,
+          runId: null,
+          nodeId: NodeId.make("node:scheduled:link"),
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          type: "link_request",
+          status: "waiting",
+          title: "Link environment",
+          reason: "Need linked machine",
+          hint: "vps",
+          linkStatus: "pending",
+          startedAt: linkAt,
+          updatedAt: linkAt,
+          completedAt: null,
+        },
+      });
+
+      // MCP-created scheduled task fires with createdBy: "agent" and scheduledTaskId set.
+      const run1 = RunId.make(`run:${threadId}:1`);
+      yield* store.apply({
+        id: EventId.make("event:scheduled:msg1"),
+        type: "message.updated",
+        threadId,
+        occurredAt: triggerAt,
+        payload: {
+          createdBy: "agent",
+          creationSource: "mcp",
+          scheduledTaskId,
+          id: MessageId.make("message:scheduled:msg1"),
+          threadId,
+          runId: run1,
+          nodeId: null,
+          role: "user",
+          text: "Run post-release monitor",
+          attachments: [],
+          streaming: false,
+          createdAt: triggerAt,
+          updatedAt: triggerAt,
+        },
+      });
+      yield* store.apply({
+        id: EventId.make("event:scheduled:run1-running"),
+        type: "run.created",
+        threadId,
+        occurredAt: triggerAt,
+        payload: {
+          id: run1,
+          threadId,
+          ordinal: 1,
+          providerInstanceId,
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("message:scheduled:msg1"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "running",
+          requestedAt: triggerAt,
+          startedAt: triggerAt,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      });
+      yield* assertBoth(triggerAt, true);
+
+      // Once the scheduled run completes, recency advances to completion time.
+      yield* store.apply({
+        id: EventId.make("event:scheduled:run1-done"),
+        type: "run.updated",
+        threadId,
+        occurredAt: completedAt,
+        payload: {
+          id: run1,
+          threadId,
+          ordinal: 1,
+          providerInstanceId,
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("message:scheduled:msg1"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: triggerAt,
+          startedAt: triggerAt,
+          completedAt,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      });
+      yield* assertBoth(completedAt, true);
+
+      // A genuine human reply dismisses the link card and takes over recency without later wakes shifting it.
+      const run2 = RunId.make(`run:${threadId}:2`);
+      yield* store.apply({
+        id: EventId.make("event:scheduled:human"),
+        type: "message.updated",
+        threadId,
+        occurredAt: humanAt,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: MessageId.make("message:scheduled:human"),
+          threadId,
+          runId: run2,
+          nodeId: null,
+          role: "user",
+          text: "Looks good",
+          attachments: [],
+          streaming: false,
+          createdAt: humanAt,
+          updatedAt: humanAt,
+        },
+      });
+      yield* store.apply({
+        id: EventId.make("event:scheduled:run2-done"),
+        type: "run.created",
+        threadId,
+        occurredAt: wakeCompletedAt,
+        payload: {
+          id: run2,
+          threadId,
+          ordinal: 2,
+          providerInstanceId,
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("message:scheduled:human"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: humanAt,
+          startedAt: humanAt,
+          completedAt: wakeCompletedAt,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      });
+      yield* assertBoth(humanAt, false);
+    }).pipe(Effect.provide(layerSql)),
 );

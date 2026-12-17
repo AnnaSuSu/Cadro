@@ -1,6 +1,8 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import {
+  DEFAULT_SERVER_SETTINGS,
+  type ServerSettings as Settings,
   ProviderDriverKind,
   SecretProviderId,
   ServerConfigStreamEvent,
@@ -11,14 +13,14 @@ import {
 import * as SecretResolver from "@cadro/secret-provider-core/server/SecretResolver";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
+import * as PubSub from "effect/PubSub";
+import * as Ref from "effect/Ref";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
-import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as UsageLimitSources from "./UsageLimitSources.ts";
 
@@ -97,9 +99,6 @@ it.effect("keeps malformed source URLs encodable for config subscribers", () =>
           },
         },
       }),
-      Layer.mock(BackgroundPolicy.BackgroundPolicy)({
-        shouldRunScopeWork: () => Effect.succeed(false),
-      }),
       Layer.succeed(
         HttpClient.HttpClient,
         HttpClient.make(() => Effect.die("Unexpected network request")),
@@ -107,6 +106,68 @@ it.effect("keeps malformed source URLs encodable for config subscribers", () =>
       NodeCrypto.layer,
     ]),
   ),
+);
+
+it.effect("reads sources only on request and prunes disabled or removed sources", () =>
+  Effect.gen(function* () {
+    const keep = UsageLimitSourceId.make("keep");
+    const disable = UsageLimitSourceId.make("disable");
+    const remove = UsageLimitSourceId.make("remove");
+    const add = UsageLimitSourceId.make("add");
+    const config = {
+      kind: "http",
+      enabled: true,
+      url: "https://quota.test/",
+      managementKey: "",
+    } as const;
+    const settings = yield* Ref.make<Settings>({
+      ...DEFAULT_SERVER_SETTINGS,
+      usageLimitSources: { [keep]: config, [disable]: config, [remove]: config },
+    });
+    const changes = yield* PubSub.unbounded<Settings>();
+    const requests = yield* Ref.make(0);
+    const sources = yield* UsageLimitSources.make.pipe(
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Ref.update(requests, (n) => n + 1).pipe(
+            Effect.as(
+              HttpClientResponse.fromWeb(request, Response.json({ version: 1, accounts: [] })),
+            ),
+          ),
+        ),
+      ),
+      Effect.provide(
+        Layer.mock(ServerSettings.ServerSettingsService)({
+          getSettings: Ref.get(settings),
+          streamChanges: Stream.fromPubSub(changes),
+        }),
+      ),
+    );
+    yield* TestClock.adjust("1 hour");
+    expect(yield* sources.current).toEqual([]);
+    expect(yield* Ref.get(requests)).toBe(0);
+    yield* sources.refresh;
+    expect(yield* Ref.get(requests)).toBe(3);
+    const pruned = yield* Stream.toPull(
+      sources.streamChanges.pipe(Stream.filter((next) => next.length === 1)),
+    );
+    const next = yield* Ref.updateAndGet(settings, (current) => ({
+      ...current,
+      usageLimitSources: {
+        [keep]: config,
+        [disable]: { ...config, enabled: false },
+        [add]: config,
+      },
+    }));
+    yield* PubSub.publish(changes, next);
+    expect((yield* pruned)[0]!.map((entry) => entry.id)).toEqual([keep]);
+    yield* TestClock.adjust("1 hour");
+    expect(yield* Ref.get(requests)).toBe(3);
+    yield* sources.refresh;
+    expect((yield* sources.current).map((entry) => entry.id)).toEqual([keep, add]);
+    expect(yield* Ref.get(requests)).toBe(5);
+  }).pipe(Effect.provide([Layer.mock(SecretResolver.SecretResolver)({}), NodeCrypto.layer])),
 );
 
 it.effect("publishes validated HTTP quotas as display-only accounts", () => {
@@ -176,9 +237,6 @@ it.effect("publishes validated HTTP quotas as display-only accounts", () => {
           },
         },
       }),
-      Layer.mock(BackgroundPolicy.BackgroundPolicy)({
-        shouldRunScopeWork: () => Effect.succeed(false),
-      }),
       Layer.succeed(HttpClient.HttpClient, client),
       NodeCrypto.layer,
     ]),
@@ -193,6 +251,7 @@ it.effect("reads a management key from its secret provider", () => {
   });
   return Effect.gen(function* () {
     const sources = yield* UsageLimitSources.make;
+    yield* sources.refresh;
     const snapshots = yield* sources.streamChanges.pipe(
       Stream.filter((next) => next.length > 0),
       Stream.runHead,
@@ -223,9 +282,6 @@ it.effect("reads a management key from its secret provider", () => {
             enabled: true,
           },
         },
-      }),
-      Layer.mock(BackgroundPolicy.BackgroundPolicy)({
-        shouldRunScopeWork: () => Effect.succeed(false),
       }),
       Layer.succeed(SecretResolver.SecretResolver, {
         label: (provider) => Effect.succeed(provider),
@@ -293,9 +349,6 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
             enabled: true,
           },
         },
-      }),
-      Layer.mock(BackgroundPolicy.BackgroundPolicy)({
-        shouldRunScopeWork: () => Effect.succeed(false),
       }),
       Layer.succeed(SecretResolver.SecretResolver, {
         label: (provider) => Effect.succeed(provider),
@@ -477,24 +530,11 @@ it.each([
   ).toBe(expected);
 });
 
-it.effect("the reset fallback refreshes its hub, and a stalled hub cannot hold the failure", () =>
+it.effect("the reset fallback uses only cached readings from the matching hub", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW);
-    const roomLeft = { ...hub([{ windows: [spent("five_hour", 2)] }]), origin: "http://hub.test" };
-    const cached = {
-      ...roomLeft,
-      accounts: roomLeft.accounts.map((account) => ({
-        ...account,
-        usageLimits: {
-          ...account.usageLimits,
-          windows: account.usageLimits.windows.map((window) => ({ ...window, usedPercent: 99 })),
-        },
-      })),
-    };
-    let current: ReadonlyArray<UsageLimitSourceSnapshot> = [cached];
-    let refresh: Effect.Effect<void> = Effect.sync(() => {
-      current = [roomLeft];
-    });
+    const exhausted = { ...hub([{ windows: [spent("five_hour", 2)] }]), origin: "http://hub.test" };
+    let current: ReadonlyArray<UsageLimitSourceSnapshot> = [exhausted];
     const lookup = UsageLimitSources.UsageLimitResetFallback.pipe(
       Effect.flatMap((fallback) =>
         fallback.resetAt(ProviderDriverKind.make("claudeAgent"), "http://hub.test", null),
@@ -504,18 +544,14 @@ it.effect("the reset fallback refreshes its hub, and a stalled hub cannot hold t
           Layer.provide(
             Layer.mock(UsageLimitSources.UsageLimitSources)({
               current: Effect.sync(() => current),
-              refresh: Effect.suspend(() => refresh),
+              refresh: Effect.die("reset lookup must not refresh"),
             }),
           ),
         ),
       ),
     );
-    // The last poll saw room; the account was spent after it.
     expect(yield* lookup).toBe(at(2));
-    current = [cached];
-    refresh = Effect.never;
-    const stalled = yield* Effect.forkChild(lookup);
-    yield* TestClock.adjust("5 seconds");
-    expect(yield* Fiber.join(stalled)).toBeNull();
+    current = [{ ...exhausted, origin: "http://other.test" }];
+    expect(yield* lookup).toBeNull();
   }),
 );

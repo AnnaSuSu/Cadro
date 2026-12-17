@@ -87,6 +87,28 @@ it.effect.each([
   }),
 );
 
+it.effect("accepts plain text transcription cleanup replies from text generators", () =>
+  Effect.gen(function* () {
+    const upstream = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        choices: [{ finish_reason: "stop", message: { content: "这个你加了是吧？" } }],
+      }),
+    );
+    const generators = yield* TextGenerators.TextGenerators.pipe(
+      Effect.provide(layer({ kind: "openaiCompatible", apiKey: "secret" })),
+    );
+    const run = yield* generators.runner(ID);
+    const result = yield* run!({
+      operation: "generateTranscriptionPostProcessing",
+      cwd: "/unused",
+      prompt: "Return only the cleaned transcript.",
+      outputSchema: Schema.Struct({ transcription: Schema.String }),
+      modelSelection: { instanceId: ID, model: "gpt-4.1-mini" },
+    }).pipe(Effect.provideService(FetchHttpClient.Fetch, upstream));
+    expect(result).toEqual({ transcription: "这个你加了是吧？" });
+  }),
+);
+
 it.effect("a turned-off text generator fails instead of calling its API", () =>
   Effect.gen(function* () {
     const upstream = vi.fn<typeof fetch>();

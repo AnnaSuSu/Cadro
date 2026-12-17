@@ -1,4 +1,5 @@
 import { formatProviderSkillDisplayName } from "@cadro/shared/inlineSkills";
+import type { ComposerThreadItem } from "@cadro/client-runtime/composerThreadItems";
 import type { ComposerPathSearchTarget } from "@cadro/client-runtime/state/threads";
 import {
   resolveProviderSkillSourceKind,
@@ -11,13 +12,15 @@ import {
   type ProviderDriverKind,
   type ProviderInstanceId,
   type PullRequestContextMetadata,
-  type ScopedThreadRef,
   type ServerProviderSkill,
   type ServerProviderSlashCommand,
 } from "@cadro/contracts";
 import {
   BlocksIcon,
+  BotIcon,
+  CornerLeftUpIcon,
   FolderIcon,
+  GitForkIcon,
   MessagesSquareIcon,
   PackageIcon,
   SettingsIcon,
@@ -25,12 +28,12 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { msg, useGT, useMessages } from "gt-react";
-import { memo, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, memo, useLayoutEffect, useRef, useState } from "react";
 
 import { type ComposerSlashCommand, type ComposerTriggerKind } from "../../composer-logic";
 import { cn } from "~/lib/utils";
 import { Badge } from "../ui/badge";
-import { Command, CommandGroup, CommandItem, CommandList } from "../ui/command";
+import { Command, CommandGroup, CommandItem, CommandList, CommandListHeading } from "../ui/command";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { PierreEntryIcon } from "./PierreEntryIcon";
@@ -42,6 +45,7 @@ export type ComposerCommandItem =
   | {
       id: string;
       type: "path";
+      group?: "files" | "other";
       path: string;
       pathKind: ProjectEntry["kind"];
       searchTarget: ComposerPathSearchTarget;
@@ -78,13 +82,7 @@ export type ComposerCommandItem =
       label: string;
       description: string;
     }
-  | {
-      id: string;
-      type: "thread";
-      thread: ScopedThreadRef;
-      label: string;
-      description: string;
-    }
+  | ComposerThreadItem
   | {
       id: string;
       type: "environment";
@@ -106,6 +104,28 @@ export type ComposerCommandItem =
       description: string;
     };
 
+const MENTION_GROUP_LABELS = {
+  "related-threads": msg("Subagents & related"),
+  "recent-threads": msg("Recent threads"),
+  threads: msg("Threads"),
+  files: msg("Files"),
+  other: msg("Other"),
+};
+
+function mentionGroup(item: ComposerCommandItem) {
+  if (item.type === "thread") return item.group ?? "threads";
+  if (item.type === "path") return item.group ?? "files";
+  return "other";
+}
+
+const THREAD_ICONS: Record<NonNullable<ComposerThreadItem["threadKind"]>, LucideIcon> = {
+  subagent: BotIcon,
+  fork: GitForkIcon,
+  parent: CornerLeftUpIcon,
+  "side-chat": MessagesSquareIcon,
+  thread: MessagesSquareIcon,
+};
+
 export const ComposerCommandMenu = memo(function ComposerCommandMenu(props: {
   listId: string;
   items: ComposerCommandItem[];
@@ -120,6 +140,8 @@ export const ComposerCommandMenu = memo(function ComposerCommandMenu(props: {
   const gt = useGT();
   const m = useMessages();
   const listRef = useRef<HTMLDivElement>(null);
+  const groups = props.triggerKind === "path" ? props.items.map(mentionGroup) : [];
+  const showHeadings = groups.some((group) => group !== groups[0]);
 
   // oxlint-disable-next-line cadro/no-unreasoned-state-sync -- scrolls the highlighted menu item's DOM node into view
   useLayoutEffect(() => {
@@ -154,18 +176,25 @@ export const ComposerCommandMenu = memo(function ComposerCommandMenu(props: {
             className="max-h-72 min-h-0 scroll-pb-6"
           >
             <CommandGroup>
-              {props.items.map((item) => (
-                <ComposerCommandMenuItem
-                  key={item.id}
-                  optionId={composerSuggestionOptionId(props.listId, item.id)}
-                  item={item}
-                  triggerKind={props.triggerKind}
-                  resolvedTheme={props.resolvedTheme}
-                  isActive={props.activeItemId === item.id}
-                  onHighlight={props.onHighlightedItemChange}
-                  onSelect={props.onSelect}
-                />
-              ))}
+              {props.items.map((item, index) => {
+                const group = groups[index];
+                return (
+                  <Fragment key={item.id}>
+                    {showHeadings && group && group !== groups[index - 1] ? (
+                      <CommandListHeading>{m(MENTION_GROUP_LABELS[group])}</CommandListHeading>
+                    ) : null}
+                    <ComposerCommandMenuItem
+                      optionId={composerSuggestionOptionId(props.listId, item.id)}
+                      item={item}
+                      triggerKind={props.triggerKind}
+                      resolvedTheme={props.resolvedTheme}
+                      isActive={props.activeItemId === item.id}
+                      onHighlight={props.onHighlightedItemChange}
+                      onSelect={props.onSelect}
+                    />
+                  </Fragment>
+                );
+              })}
             </CommandGroup>
           </CommandList>
         ) : (
@@ -203,6 +232,8 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
   const m = useMessages();
   const skillSourceKind =
     props.item.type === "skill" ? resolveProviderSkillSourceKind(props.item.skill) : null;
+  const ThreadIcon =
+    props.item.type === "thread" ? THREAD_ICONS[props.item.threadKind ?? "thread"] : null;
   const isSlashSkill =
     props.triggerKind === "slash-command" && props.item.type === "skill" ? props.item.skill : null;
   const pullRequestPresentation =
@@ -241,8 +272,8 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
           theme={props.resolvedTheme}
         />
       ) : null}
-      {props.item.type === "thread" ? (
-        <MessagesSquareIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
+      {ThreadIcon ? (
+        <ThreadIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
       ) : null}
       {props.item.type === "environment" ? (
         <EnvironmentMachineIcon

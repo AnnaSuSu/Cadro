@@ -6,7 +6,6 @@ import { type BackgroundActivityProfile } from "@cadro/contracts";
 import { DEFAULT_UNIFIED_SETTINGS } from "@cadro/contracts/settings";
 import { resolveServerBackgroundActivitySettings } from "@cadro/shared/backgroundActivitySettings";
 import * as Duration from "effect/Duration";
-import * as Equal from "effect/Equal";
 import {
   useScopedSettings,
   useScopedSettingsMixed,
@@ -30,7 +29,7 @@ import {
   backgroundActivityOverrideSettings,
   backgroundActivitySharedPolicySettings,
   durationToSeconds,
-  PROVIDER_HEALTH_INTERVAL_STEP_SECONDS,
+  hasChangedBackgroundActivitySettings,
   resolveBackgroundActivityProfileOption,
 } from "./SettingsPanels.logic";
 import { IntervalSecondsField } from "./IntervalSecondsField";
@@ -105,9 +104,6 @@ function BackgroundActivityAdvancedDialog({
   const activeProfile = resolvedBackgroundActivity.profile;
   const automaticGitFetchIntervalSeconds = durationToSeconds(
     resolvedBackgroundActivity.automaticGitFetchInterval,
-  );
-  const providerHealthRefreshIntervalSeconds = durationToSeconds(
-    resolvedBackgroundActivity.providerHealthRefreshInterval,
   );
   const hostPowerMonitorActiveIntervalSeconds = durationToSeconds(
     resolvedBackgroundActivity.hostPowerMonitorActiveInterval,
@@ -201,45 +197,6 @@ function BackgroundActivityAdvancedDialog({
                         settings.backgroundActivity,
                         resolvedBackgroundActivity,
                         { automaticGitFetchInterval: Duration.seconds(seconds) },
-                      ),
-                      options,
-                    )
-                  }
-                />
-                <span className="text-xs text-muted-foreground">
-                  <T>seconds</T>
-                </span>
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="min-w-0 space-y-1">
-                <div className="text-sm font-medium">
-                  <T>Provider health interval</T>
-                </div>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  <T>
-                    Refresh provider availability, versions, and auth state. Model catalog updates
-                    follow Provider update checks.
-                  </T>
-                </p>
-              </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <IntervalSecondsField
-                  labels={{
-                    decrease: gt("Decrease provider health interval"),
-                    input: gt("Provider health interval in seconds"),
-                    increase: gt("Increase provider health interval"),
-                  }}
-                  value={providerHealthRefreshIntervalSeconds}
-                  min={0}
-                  step={PROVIDER_HEALTH_INTERVAL_STEP_SECONDS}
-                  onCommit={(seconds, options) =>
-                    updateSettings(
-                      backgroundActivityOverrideSettings(
-                        settings.backgroundActivity,
-                        resolvedBackgroundActivity,
-                        { providerHealthRefreshInterval: Duration.seconds(seconds) },
                       ),
                       options,
                     )
@@ -387,10 +344,7 @@ export function BackgroundActivitySettingsRow() {
           profile: m(BACKGROUND_ACTIVITY_PROFILE_LABELS[activeBackgroundActivityProfile]),
         })
       : m(BACKGROUND_ACTIVITY_PROFILE_DESCRIPTIONS[resolvedBackgroundActivity.profile]);
-  const canResetBackgroundActivity = !Equal.equals(
-    settings.backgroundActivity,
-    DEFAULT_UNIFIED_SETTINGS.backgroundActivity,
-  );
+  const canResetBackgroundActivity = hasChangedBackgroundActivitySettings(settings);
 
   return (
     <SettingsRow
@@ -401,9 +355,7 @@ export function BackgroundActivitySettingsRow() {
         <span className="inline-flex items-center gap-1.5">
           {searchableSetting("background-activity").title}
           <PolicyTooltip>
-            {gt(
-              "This shared policy gates background work such as Git refreshes and provider health probes after their individual intervals elapse.",
-            )}
+            {gt("This policy controls when background tasks such as Git refreshes can run.")}
           </PolicyTooltip>
         </span>
       }

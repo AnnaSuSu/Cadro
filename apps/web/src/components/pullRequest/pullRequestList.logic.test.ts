@@ -9,6 +9,7 @@ import type {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  combineInvolvedPullRequestLists,
   pullRequestHostActions,
   largestPullRequestReadCount,
   pullRequestQuickActions,
@@ -23,6 +24,7 @@ import {
   pullRequestStatsKeysToRequest,
   pullRequestStatsRefreshBatches,
   mergePullRequestDiffStats,
+  withDiffStat,
   partitionPullRequestsWithPriority,
   pullRequestAuthorChoices,
   selectedPullRequestAuthor,
@@ -88,6 +90,7 @@ describe("visible pull request line-count targets", () => {
       {
         environmentId: ENV_1,
         projectId: "project-1",
+        repository: "example/cadro",
         number: 1,
         additions: 1,
         deletions: 1,
@@ -102,8 +105,33 @@ describe("visible pull request line-count targets", () => {
     );
     expect([...keys]).toEqual([secondKey]);
     expect(pullRequestStatsBatches(entriesByKey, keys)[0]?.input.refs).toEqual([
-      { projectId: "project-1", repository: "example/cadro", number: 2 },
+      { projectId: "project-1", host: "github.com", repository: "example/cadro", number: 2 },
     ]);
+  });
+
+  it("keeps line counts apart by repository and host and reads older hostless counts", () => {
+    const own = entry({ additions: 0, deletions: 0, number: 42 });
+    const stat = {
+      environmentId: ENV_1,
+      projectId: own.projectId,
+      repository: own.repository.toUpperCase(),
+      number: own.number,
+      deletions: 0,
+    };
+    const otherStats = mergePullRequestDiffStats(new Map(), [
+      { ...stat, host: "gitlab.com", additions: 20 },
+      { ...stat, host: "github.com", repository: "example/other", additions: 30 },
+    ]);
+    expect(withDiffStat(own, otherStats)).toEqual(own);
+
+    const legacyStats = mergePullRequestDiffStats(otherStats, [{ ...stat, additions: 5 }]);
+    expect(withDiffStat(own, legacyStats)).toMatchObject({ additions: 5 });
+    expect(
+      withDiffStat(
+        own,
+        mergePullRequestDiffStats(legacyStats, [{ ...stat, host: "GITHUB.COM", additions: 10 }]),
+      ),
+    ).toMatchObject({ additions: 10 });
   });
 
   it("keeps every per-environment batch within the stats contract limit", () => {
@@ -217,6 +245,71 @@ describe("ranking what a search found", () => {
     });
 
     expect(entries.map((entry) => entry.number)).toEqual([1, 2, 3]);
+  });
+
+  it("ranks involved search matches within each partition and keeps team review requests", () => {
+    const team = row({ number: 1, title: "Toast controls" });
+    const hosted = row({ number: 2, title: "Notifications", updatedAt: "2026-08-01T00:00:00Z" });
+    const partial = row({ number: 3, title: "Update toaster fixtures" });
+    const draft = row({ number: 4, title: "Toasts in bulk", isDraft: true });
+    const stranger = row({ number: 5, title: "Fix toasted sidebar" });
+    const mine = row({ number: 6, title: "Fix toasts" });
+    const { groups } = pullRequestGroups({
+      known: [hosted, team, stranger, mine],
+      baseline: [stranger, partial],
+      providers: [
+        {
+          host: "github.com",
+          kind: SourceControlProviderKind.make("github"),
+          searchesOnHost: true,
+          projectCount: 1,
+          configured: true,
+          detail: null,
+        },
+      ],
+      viewers: VIEWERS,
+      involvement: "involved",
+      localFilters: { draft: "hide" },
+      hasLocalFilters: true,
+      text: "toa",
+      answeredLocally: true,
+      baselineEmpty: false,
+      held: undefined,
+      authored: [mine],
+      reviewing: [hosted, draft, team, mine],
+      baselinePartitions: { reviewing: [partial] },
+      partitionsWanted: true,
+    });
+    expect(groups.map(({ key, entries }) => [key, entries.map(({ number }) => number)])).toEqual([
+      ["authored", [6]],
+      ["reviewRequested", [1, 2, 3]],
+    ]);
+  });
+
+  it("only carries known authored and review-requested rows while switching to involved", () => {
+    const mine = row({ number: 1, author: { login: "Bilal", name: null, avatarUrl: null } });
+    const requested = row({ number: 2, viewerReviewRequested: true });
+    const stranger = row({ number: 3 });
+    const { groups } = pullRequestGroups({
+      known: [stranger, mine, requested],
+      baseline: undefined,
+      providers: [],
+      viewers: VIEWERS,
+      involvement: "involved",
+      localFilters: {},
+      hasLocalFilters: false,
+      text: "",
+      answeredLocally: false,
+      baselineEmpty: false,
+      held: undefined,
+      authored: undefined,
+      reviewing: undefined,
+      partitionsWanted: true,
+    });
+    expect(groups.map(({ key, entries }) => [key, entries])).toEqual([
+      ["authored", [mine]],
+      ["reviewRequested", [requested]],
+    ]);
   });
 });
 
@@ -415,8 +508,39 @@ describe("remembered pull request list controls", () => {
   // regression: #9188 corrupt stored list controls broke the page
   it("falls back to the default controls when storage is corrupt", () => {
     const storage = makeStorage();
+    expect(readPullRequestListPreferences(storage)).toEqual({
+      involvement: "involved",
+      state: "open",
+    });
     storage.setItem("t3.pullRequests.preferences", "{not json");
-    expect(readPullRequestListPreferences(storage)).toEqual({ involvement: "all", state: "open" });
+    expect(readPullRequestListPreferences(storage)).toEqual({
+      involvement: "involved",
+      state: "open",
+    });
+  });
+
+  it.each(["all", "authored", "reviewing"] as const)(
+    "reads legacy %s preferences, upgrading only the old default",
+    (involvement) => {
+      const storage = makeStorage();
+      const preferences = { involvement, state: "closed", sort: "oldest", projectId: "acme" };
+      storage.setItem("t3.pullRequests.preferences", JSON.stringify(preferences));
+      expect(readPullRequestListPreferences(storage)).toEqual({
+        ...preferences,
+        involvement: involvement === "all" ? "involved" : involvement,
+      });
+    },
+  );
+
+  it("keeps a saved explicit All selection", () => {
+    const storage = makeStorage();
+    const preferences = { involvement: "all", state: "open" } as const;
+    writePullRequestListPreferences(preferences, storage);
+    expect(JSON.parse(storage.getItem("t3.pullRequests.preferences")!)).toEqual({
+      ...preferences,
+      v: 2,
+    });
+    expect(readPullRequestListPreferences(storage)).toEqual(preferences);
   });
 
   it("falls back when browser policy denies storage", () => {
@@ -428,7 +552,10 @@ describe("remembered pull request list controls", () => {
         throw new Error("storage denied");
       },
     };
-    expect(readPullRequestListPreferences(denied)).toEqual({ involvement: "all", state: "open" });
+    expect(readPullRequestListPreferences(denied)).toEqual({
+      involvement: "involved",
+      state: "open",
+    });
     expect(() =>
       writePullRequestListPreferences({ involvement: "all", state: "open" }, denied),
     ).not.toThrow();
@@ -605,6 +732,56 @@ describe("merging the environments' own listings", () => {
       [ENV_1]: { "github.com acme/first": "cursor-1", "github.com acme/second": "cursor-2" },
     });
     expect(merged?.truncatedEnvironments).toEqual([ENV_1]);
+  });
+
+  it("combines involved rows and host metadata without combining their cursors", () => {
+    const first = entry({ number: 1 });
+    const updated = entry({ number: 1, updatedAt: "2026-07-03T00:00:00Z" });
+    const otherEnvironment = entry({ number: 2, updatedAt: "2026-07-04T00:00:00Z" });
+    const nextCursors = { "github.com example/cadro": "cursor" };
+    const error = { projectId: first.projectId, projectTitle: "Web", message: "Not signed in" };
+    const authored = mergePullRequestLists([
+      [
+        ENV_1,
+        answer({
+          entries: [first, entry({ number: 2 })],
+          errors: [error],
+          truncated: true,
+          nextCursors,
+        }),
+      ],
+    ]);
+    const reviewing = mergePullRequestLists([
+      [ENV_1, answer({ entries: [updated], errors: [error], truncated: true, nextCursors })],
+      [
+        ENV_2,
+        answer({
+          viewers: { "github.com": "Octocat" },
+          providers: [{ ...answer().providers[0]!, configured: false, searchesOnHost: false }],
+          entries: [otherEnvironment],
+          truncated: true,
+          nextCursors,
+        }),
+      ],
+    ]);
+    expect(combineInvolvedPullRequestLists(authored, reviewing)).toMatchObject({
+      viewers: { [`${ENV_1} github.com`]: "Bilal", [`${ENV_2} github.com`]: "Octocat" },
+      providers: [{ host: "github.com", projectCount: 2, configured: true, searchesOnHost: false }],
+      entries: [
+        { ...updated, environmentId: ENV_1 },
+        { ...entry({ number: 2 }), environmentId: ENV_1 },
+      ],
+      errors: [{ ...error, environmentId: ENV_1 }],
+      truncated: true,
+      nextCursors: {},
+      truncatedEnvironments: [ENV_1, ENV_2],
+    });
+    expect(combineInvolvedPullRequestLists(authored, reviewing)?.nextCursors).toEqual({});
+    expect(combineInvolvedPullRequestLists(null, reviewing)).toEqual({
+      ...reviewing,
+      nextCursors: {},
+    });
+    expect(combineInvolvedPullRequestLists(null, null)).toBeNull();
   });
 });
 

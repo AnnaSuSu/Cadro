@@ -146,13 +146,15 @@ export function evaluatePullRequestWatch(
     gate.every((check) => check.status !== "pending" && !isFailedCheck(check));
   if (checks.length > 0 && !(unread && passedNow)) {
     const gateNames = gate.map((check) => check.name);
+    // A pending rerun keeps the pass recorded until a gate check fails.
     const told = passed && passedChecks.length === 0 ? gateNames : passedChecks;
+    const gateFailed = gate.some(isFailedCheck);
     // Required checks can finish between sweeps; detect new names. With no required checks, ignore advisory gate growth.
     const gateGrew = required.length > 0 && gateNames.some((name) => !told.includes(name));
     // Other checks still pending when required ones passed are owed one wake when all settle.
     // Only those are owed, so later advisory churn never wakes. One turned required is gate news.
     const owed =
-      passedNow && passed
+      !gateFailed && told.length > 0
         ? checks
             .filter((check) => check.required !== true && owedChecks.includes(check.name))
             .map((check) => check.name)
@@ -162,7 +164,7 @@ export function evaluatePullRequestWatch(
       awaitingApproval.length === 0 &&
       checks.every((check) => check.status !== "pending");
     owedChecks = owed;
-    if (passedNow && (!passed || gateGrew)) {
+    if (passedNow && (told.length === 0 || gateGrew)) {
       // CI running at the start that has since settled green is news. The start rollup can be
       // pending only on optional checks, so a passed gate alone is not.
       if (!checksBaseline || (watch.checksPending === true && settled)) {
@@ -177,7 +179,7 @@ export function evaluatePullRequestWatch(
     } else if (settled && owed.length > 0) {
       changes.push({ kind: "checks-passed", count: checks.length, required: false });
       owedChecks = [];
-    } else if (gate.some(isFailedCheck)) {
+    } else if (gateFailed) {
       // A failed gate never sends the passed wake. A failure seen while other checks still run, or
       // a failed check that ran again, owes one wake once every check has finished. Only whether
       // the list is empty matters here, and the failed checks are never empty.
@@ -197,7 +199,7 @@ export function evaluatePullRequestWatch(
       }
     }
     passed = passedNow;
-    passedChecks = passedNow ? gateNames : [];
+    passedChecks = gateFailed ? [] : passedNow ? gateNames : told;
   }
 
   // Only a head never read with checks waits for them; a legacy watch's clock starts at its next

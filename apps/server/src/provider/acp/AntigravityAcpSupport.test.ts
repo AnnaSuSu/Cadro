@@ -5,21 +5,25 @@ import {
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   type ChatAttachment,
 } from "@cadro/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import {
   applyAntigravityAcpModelSelection,
-  antigravityClientInfo,
   antigravityPermissionDisposition,
+  antigravityServesCadro,
   antigravitySessionMeta,
   antigravitySessionMode,
   buildAntigravityPrompt,
+  waitForAntigravityProfileMcpServers,
 } from "./AntigravityAcpSupport.ts";
 
 const modelConfig = {
@@ -42,51 +46,55 @@ function makeModelRuntime(
     if (failure) return yield* failure;
     selections.push(model);
   });
-  const setConfigOption = Effect.fn("AntigravityAcpSupportTest.setConfigOption")(function* (
-    configId: string,
-    value: string | boolean,
-    options?: { readonly allowUnlistedValue?: boolean },
-  ) {
-    selections.push(
-      `${configId}=${String(value)}${options?.allowUnlistedValue === true ? " (unlisted)" : ""}`,
-    );
-    return { configOptions };
-  });
+  const setConfigOption = Effect.fn("AntigravityAcpSupportTest.setConfigOption")(
+    (
+      configId: string,
+      value: string | boolean,
+      options?: { readonly allowUnlistedValue?: boolean },
+    ) =>
+      Effect.sync(() => {
+        selections.push(
+          `${configId}=${String(value)}${options?.allowUnlistedValue === true ? " (unlisted)" : ""}`,
+        );
+        return { configOptions };
+      }),
+  );
   return {
     runtime: { getConfigOptions: Effect.succeed(configOptions), setModel, setConfigOption },
     selections,
   };
 }
 
-describe("Antigravity release gates", () => {
+describe("antigravityServesCadro", () => {
+  // The model manifest accepts the same `v` and `agy_acp_server_` prefixes.
   it.each([
-    { version: "1.5.0", ownName: false, advertisedAppend: false },
-    { version: "1.5.1", ownName: true, advertisedAppend: false },
-    { version: "1.5.7", ownName: true, advertisedAppend: true },
-    { version: undefined, ownName: false, advertisedAppend: false },
-    { version: "unknown", ownName: false, advertisedAppend: false },
-  ])(
-    "$version: advertised system append $advertisedAppend, own client name $ownName",
-    ({ version, ownName, advertisedAppend }) => {
-      const initialize = {
-        protocolVersion: 1,
-        ...(advertisedAppend
-          ? { agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } }
-          : {}),
-        ...(version === undefined
-          ? {}
-          : { agentInfo: { name: "Antigravity ACP Server", version } }),
-      };
-      // Helpers send no append.
-      expect(antigravitySessionMeta(initialize)).toBeUndefined();
-      expect(antigravitySessionMeta(initialize, "<pull_request_linking/>")).toEqual(
-        advertisedAppend
-          ? { antigravity: { systemPrompt: { append: "<pull_request_linking/>" } } }
-          : undefined,
-      );
-      expect(antigravityClientInfo(version).name).toBe(ownName ? "cadro" : "zed");
-    },
-  );
+    ["1.5.0", false],
+    ["v1.5.0", false],
+    ["agy_acp_server_1.5.0", false],
+    ["1.5.1", true],
+    ["agy_acp_server_1.5.12", true],
+    ["custom", true],
+  ] as const)("%s → %s", (version, serves) => {
+    expect(antigravityServesCadro(version)).toBe(serves);
+  });
+});
+
+describe("Antigravity system prompt append", () => {
+  it.each([false, true])("advertised append %s", (advertisedAppend) => {
+    const initialize = {
+      protocolVersion: 1,
+      ...(advertisedAppend
+        ? { agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } }
+        : {}),
+    };
+    // Helpers send no append.
+    expect(antigravitySessionMeta(initialize)).toBeUndefined();
+    expect(antigravitySessionMeta(initialize, "<pull_request_linking/>")).toEqual(
+      advertisedAppend
+        ? { antigravity: { systemPrompt: { append: "<pull_request_linking/>" } } }
+        : undefined,
+    );
+  });
 });
 
 describe("Antigravity Auto", () => {
@@ -750,6 +758,70 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
         code: -32602,
         errorMessage: "Could not read attachment 'screen.png'.",
       });
+    }),
+  );
+});
+
+it.layer(NodeServices.layer)("waitForAntigravityProfileMcpServers", (it) => {
+  const spawnedAt = Date.UTC(2026, 0, 1);
+  const writeProfile = Effect.fn(function* (servers: Record<string, number | "disabled">) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const profile = yield* fs.makeTempDirectoryScoped();
+    const mcpServers: Record<string, object> = {};
+    for (const [name, loadedAt] of Object.entries(servers)) {
+      mcpServers[name] =
+        loadedAt === "disabled" ? { command: "x", disabled: true } : { command: "x" };
+      if (loadedAt === "disabled") continue;
+      const directory = path.join(profile, "antigravity-acp", "mcp", name);
+      yield* fs.makeDirectory(directory, { recursive: true });
+      // Numbers are seconds here.
+      yield* fs.utimes(directory, loadedAt / 1000, loadedAt / 1000);
+    }
+    yield* fs.makeDirectory(path.join(profile, "config"));
+    yield* fs.writeFileString(
+      path.join(profile, "config", "mcp_config.json"),
+      JSON.stringify({ mcpServers }),
+    );
+    return profile;
+  });
+
+  it.effect("returns once every enabled server wrote its tools after the spawn", () =>
+    Effect.gen(function* () {
+      const profile = yield* writeProfile({ hub: spawnedAt + 50, off: "disabled" });
+      yield* waitForAntigravityProfileMcpServers(profile, spawnedAt);
+    }),
+  );
+
+  it.effect("ignores tools left by an earlier process and gives up after the cap", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profile = yield* writeProfile({ hub: spawnedAt - 1_000 });
+      const staleInfo = yield* fs.stat(path.join(profile, "antigravity-acp", "mcp", "hub"));
+      const firstCheck = yield* Deferred.make<void>();
+      const secondCheck = yield* Deferred.make<void>();
+      let checks = 0;
+      const fiber = yield* Effect.forkChild(
+        waitForAntigravityProfileMcpServers(profile, spawnedAt).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            // Synchronous, so each check is judged and the next sleep starts before the test resumes.
+            stat: () =>
+              Effect.succeed(staleInfo).pipe(
+                Effect.tap(() =>
+                  Deferred.succeed(++checks === 1 ? firstCheck : secondCheck, undefined),
+                ),
+              ),
+          }),
+        ),
+      );
+      yield* Deferred.await(firstCheck);
+      yield* TestClock.adjust("100 millis");
+      // A second check means the stale folder did not count as ready.
+      yield* Deferred.await(secondCheck);
+      yield* TestClock.adjust("5 seconds");
+      yield* Fiber.join(fiber);
     }),
   );
 });

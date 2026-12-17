@@ -42,7 +42,6 @@ const makeInstance = (
   instanceId: ProviderInstanceId,
   orchestrationAdapter: ProviderAdapter.ProviderAdapterV2["Service"],
   version: string | null = null,
-  refreshedVersion = version,
 ): ProviderInstance => ({
   instanceId,
   driverKind: driver,
@@ -54,7 +53,7 @@ const makeInstance = (
   enabled: true,
   snapshot: {
     getSnapshot: Effect.succeed({ version }),
-    refresh: Effect.succeed({ version: refreshedVersion }),
+    refresh: Effect.die("starting a session must not probe the provider"),
   } as unknown as ProviderInstance["snapshot"],
   orchestrationAdapter,
   textGeneration: {} as ProviderInstance["textGeneration"],
@@ -111,15 +110,13 @@ const openOn = Effect.fn("openOn")(function* (instance: ProviderInstance) {
     .pipe(Effect.exit);
 });
 
-it.effect("refuses a session only when a fresh probe still rates the version broken", () =>
+it.effect("refuses a known broken version without probing at session start", () =>
   Effect.gen(function* () {
     const opened = { ...personalAdapter, openSession: () => Effect.succeed({} as never) };
     const refused = yield* openOn(makeInstance(personalId, opened, "0.100.0"));
     assert.include(JSON.stringify(refused), "0.100.0 does not work with this Cadro release");
-    // Updated since the last probe.
-    assert.isTrue(
-      Exit.isSuccess(yield* openOn(makeInstance(personalId, opened, "0.100.0", "0.200.0"))),
-    );
+    // A manual refresh has already observed the update.
+    assert.isTrue(Exit.isSuccess(yield* openOn(makeInstance(personalId, opened, "0.200.0"))));
     // An adapter that rates the handshake version is not judged on the probe.
     const handshake = { ...opened, checksVersionAtHandshake: true };
     assert.isTrue(Exit.isSuccess(yield* openOn(makeInstance(personalId, handshake, "0.100.0"))));

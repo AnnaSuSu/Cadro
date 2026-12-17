@@ -27,6 +27,14 @@ function matchedSearch(url: string) {
 }
 
 describe("pull requests route search", () => {
+  it("defaults to involved and keeps an explicit All scope", () => {
+    expect(matchedSearch("/pull-requests")).toMatchObject({
+      involvement: "involved",
+      state: "open",
+    });
+    expect(matchedSearch("/pull-requests?involvement=all")?.involvement).toBe("all");
+  });
+
   it("drops a q the URL parser turned into a number", () => {
     expect(matchedSearch("/pull-requests?q=4089")?.q).toBeUndefined();
     expect(matchedSearch("/pull-requests?q=true")?.q).toBeUndefined();

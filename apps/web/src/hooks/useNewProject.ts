@@ -7,7 +7,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@cadro/client-runtime/state/runtime";
-import type { EnvironmentId } from "@cadro/contracts";
+import type { EnvironmentId, ProjectIconOverride } from "@cadro/contracts";
 import { msg } from "gt-react";
 
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
@@ -27,6 +27,7 @@ function errorMessage(error: unknown): string {
 
 export function useNewProject() {
   const createNew = useAtomCommand(projectEnvironment.createNew, { reportFailure: false });
+  const updateProject = useAtomCommand(projectEnvironment.update, { reportFailure: false });
   const publishRepository = useAtomCommand(sourceControlEnvironment.publishRepository, {
     reportFailure: false,
   });
@@ -77,6 +78,7 @@ export function useNewProject() {
     readonly environmentId: EnvironmentId;
     readonly name: string;
     readonly publishTo: NewProjectPublishTarget | null;
+    readonly projectIcon?: ProjectIconOverride | null;
   }): Promise<boolean> => {
     const result = await createNew({
       environmentId: input.environmentId,
@@ -96,6 +98,12 @@ export function useNewProject() {
     }
 
     const { projectId, workspaceRoot, commitError } = result.value;
+    if (input.projectIcon) {
+      await updateProject({
+        environmentId: input.environmentId,
+        input: { projectId, projectIcon: input.projectIcon },
+      });
+    }
     toastManager.add(
       stackedThreadToast(
         commitError === undefined

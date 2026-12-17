@@ -76,5 +76,11 @@ describe("resolveCadroMcpSummaryAction", () => {
       "schedule-update",
     );
     expect(resolveCadroMcpSummaryAction("delegate_task", { task: "x" })).toBe("delegate");
+    expect(resolveCadroMcpSummaryAction("cadro.t3_mcp_server_update", { server: {} })).toBe(
+      "mcp-server-update",
+    );
+    expect(
+      resolveCadroMcpSummaryAction("cadro-direct.t3_mcp_server_update", { server: null }),
+    ).toBe("mcp-server-remove");
   });
 });

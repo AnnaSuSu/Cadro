@@ -106,12 +106,14 @@ export function retainedTerminalHistory(history: string, maxBytes: number): stri
     return "";
   }
 
-  const encoded = historyEncoder.encode(history);
-  if (encoded.byteLength <= maxBytes) {
+  // One extra UTF-16 unit keeps a split leading surrogate outside the retained byte window.
+  const suffix = history.length > maxBytes + 1 ? history.slice(-(maxBytes + 1)) : history;
+  const encoded = historyEncoder.encode(suffix);
+  if (suffix.length === history.length && encoded.byteLength <= maxBytes) {
     return history;
   }
 
-  let start = encoded.byteLength - maxBytes;
+  let start = Math.max(0, encoded.byteLength - maxBytes);
   while (start < encoded.length) {
     const byte = encoded[start];
     if (byte === undefined || (byte & 0b1100_0000) !== 0b1000_0000) {
@@ -187,7 +189,11 @@ export const TerminalAttachInput = Schema.Struct({
 });
 export type TerminalAttachInput = typeof TerminalAttachInput.Type;
 
-export const TerminalObserveInput = TerminalSessionInput;
+export const TerminalObserveInput = Schema.Struct({
+  ...TerminalSessionInput.fields,
+  // UTF-8 budget for each history snapshot. An omitted budget preserves full replay.
+  maxReplayBytes: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+});
 export type TerminalObserveInput = Schema.Codec.Encoded<typeof TerminalObserveInput>;
 
 /** Longest `data` one `terminal.write` carries, in UTF-16 code units. */

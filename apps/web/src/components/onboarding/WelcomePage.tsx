@@ -386,7 +386,7 @@ function AgentsSection({
   // The project scan only reads agents that are on, so turning one on can find more history.
   readonly onImportSourceEnabled: () => void;
 }) {
-  const { providers, serverConfig, checking, found, available } = useWelcomeAgents(environmentId);
+  const { providers, serverConfig, found, available } = useWelcomeAgents(environmentId);
   const gt = useGT();
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
     reportFailure: false,
@@ -400,14 +400,8 @@ function AgentsSection({
   const [codexSetupId, setCodexSetupId] = useState<ProviderInstanceId | null>(null);
   const [cliTerminalFor, setCliTerminalFor] = useState<ProviderInstanceId | null>(null);
 
-  // oxlint-disable-next-line cadro/no-unreasoned-state-sync -- asks the environment to refresh its provider list when the environment changes
-  useEffect(() => {
-    void refreshProviders({ environmentId, input: {} });
-  }, [environmentId, refreshProviders]);
-
-  // Opened once the finished checks find nothing, since adding an agent is then the task. A first
-  // status can be wrong, so this waits for the checks, and a later check never closes it.
-  if (moreOpen === null && !checking && found.length === 0) setMoreOpen(true);
+  // Unchecked agents need a visible manual refresh action on first launch.
+  if (moreOpen === null && providers != null && found.length === 0) setMoreOpen(true);
   const showMore = moreOpen ?? false;
   const acpAllowed = isManagedDriverAllowed(serverConfig?.managedPolicy, ACP_REGISTRY_DRIVER_KIND);
   const stateOf = (provider: ServerProvider) => welcomeAgentState(provider, serverConfig?.settings);
@@ -519,6 +513,21 @@ function AgentsSection({
         {actionLabel}
       </Button>
     );
+    if (state === "checking") {
+      const action = gt("Refresh");
+      return (
+        <Button
+          size="xs"
+          variant="outline"
+          aria-label={gt("{action}: {agent}", { action, agent: name })}
+          onClick={() =>
+            void refreshProviders({ environmentId, input: { instanceId: provider.instanceId } })
+          }
+        >
+          {action}
+        </Button>
+      );
+    }
     if (state === "disabled") {
       return (
         <Button
@@ -596,7 +605,7 @@ function AgentsSection({
           action={actionFor(provider)}
         />
       ))}
-      {checking && found.length === 0 ? (
+      {providers == null ? (
         <p className="text-sm leading-10 text-muted-foreground">
           <T>
             Checking <Var>{label}</Var>…
@@ -1057,10 +1066,6 @@ function AgentRow({
           <span className="inline-flex items-center gap-1.5 text-xs font-medium text-success-foreground">
             <CheckIcon className="size-3.5" />
             <T context="agent status">Ready</T>
-          </span>
-        ) : state === "checking" ? (
-          <span className="text-xs text-muted-foreground">
-            <T>Checking…</T>
           </span>
         ) : (
           action

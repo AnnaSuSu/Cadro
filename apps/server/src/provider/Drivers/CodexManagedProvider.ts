@@ -233,11 +233,11 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         }),
     ),
   );
+  // Loading saved sign-in methods also emits idle. Only a user action changes credentials.
   yield* runtime.auth.controller.subscribe("managed-codex-snapshot").pipe(
-    Stream.filter((state) => ["idle", "succeeded", "failed", "cancelled"].includes(state.phase)),
-    // Sign-out interrupts in-flight probes; keep listening for its subsequent idle refresh.
+    Stream.filter((state) => state.phase === "succeeded"),
     Stream.runForEach(() => snapshot.refresh.pipe(Effect.ignoreCause({ log: true }))),
-    Effect.forkScoped,
+    Effect.forkScoped({ startImmediately: true }),
   );
   const resolveRuntime = runtime.auth.controller.withAccess!(runtime.resolve);
   // Launch settings bind the refresh command to the signed-in profile. The registry
@@ -302,7 +302,11 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     snapshot,
     orchestrationAdapter,
     textGeneration,
-    auth: runtime.auth.controller,
+    auth: {
+      ...runtime.auth.controller,
+      logout: (stopSessions) =>
+        runtime.auth.controller.logout(stopSessions).pipe(Effect.tap(() => snapshot.refresh)),
+    },
     snapshotForCwd: (cwd: string) =>
       enabled
         ? resolveRuntime.pipe(

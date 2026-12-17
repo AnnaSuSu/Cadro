@@ -166,9 +166,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
           Parameters<CodexAdapterV2.CodexAppServerClientFactoryShape["open"]>[0]
         > = [];
 
-        let interruptedChecks = 0;
+        let acquisitions = 0;
         let failAcquire = false;
-        const startupChecksInterrupted = yield* Deferred.make<void>();
         const acquire = () =>
           Effect.suspend(() => {
             if (failAcquire)
@@ -178,13 +177,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
                   detail: "The fixture runtime is unavailable",
                 }),
               );
-            if (interruptedChecks === 2) return Effect.succeed(executable);
-            interruptedChecks += 1;
-            return (
-              interruptedChecks === 2
-                ? Deferred.succeed(startupChecksInterrupted, undefined)
-                : Effect.void
-            ).pipe(Effect.andThen(Effect.interrupt));
+            acquisitions++;
+            return Effect.succeed(executable);
           });
         const instance = yield* CodexDriver.create({
           instanceId,
@@ -239,7 +233,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
           Stream.runHead,
           Effect.forkScoped,
         );
-        yield* Deferred.await(startupChecksInterrupted);
+        yield* TestClock.adjust("1 second");
+        expect(acquisitions).toBe(0);
         const refresh = yield* instance.snapshot.refresh.pipe(Effect.forkChild);
         if (replacementTiming === "during-probe") {
           yield* Deferred.await(probeEntered);
@@ -904,14 +899,13 @@ it.layer(layerTest)("CodexDriver", (it) => {
     { skip: windowsHost },
   );
 
-  it.effect("probes again when auth.json in the Codex home changes", () =>
+  it.effect("does not probe on startup or when auth.json changes", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const codexHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-auth-watch-" });
-      const watchedPath = yield* Deferred.make<string>();
       const homeEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
       const probes = yield* Queue.unbounded<void>();
-      yield* CodexDriver.create({
+      const instance = yield* CodexDriver.create({
         instanceId: ProviderInstanceId.make("codex-auth-watch"),
         displayName: "Codex auth watch",
         enabled: true,
@@ -921,10 +915,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
         // OS watchers can miss events written right after they start, so the test supplies them.
         Effect.provideService(FileSystem.FileSystem, {
           ...fs,
-          watch: (path) =>
-            Stream.unwrap(
-              Deferred.succeed(watchedPath, path).pipe(Effect.as(Stream.fromQueue(homeEvents))),
-            ),
+          watch: () => Stream.fromQueue(homeEvents),
         }),
         Effect.provideService(
           ChildProcessSpawner.ChildProcessSpawner,
@@ -944,13 +935,13 @@ it.layer(layerTest)("CodexDriver", (it) => {
           ),
         ),
       );
-      expect(yield* Deferred.await(watchedPath)).toBe(codexHome);
-      yield* Queue.take(probes);
-
+      yield* TestClock.adjust("1 second");
       yield* Queue.offer(homeEvents, { _tag: "Update", path: "auth.json" });
       yield* TestClock.adjust("250 millis");
 
-      yield* Queue.take(probes);
+      expect(yield* Queue.size(probes)).toBe(0);
+      yield* instance.snapshot.refresh;
+      expect(yield* Queue.size(probes)).toBe(1);
     }),
   );
 });

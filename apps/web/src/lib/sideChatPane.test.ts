@@ -4,6 +4,7 @@ import { expect, it } from "vite-plus/test";
 
 import { selectActiveRightPanelSurface, useRightPanelStore } from "../rightPanelStore";
 import { selectThreadRightPanelState } from "../rightPanelStore";
+import { useWorkspaceTilingStore } from "../workspaceTilingStore";
 import { openSideThread, resolveThreadOpenRoute } from "./sideChatPane";
 
 const environmentId = EnvironmentId.make("environment:test");
@@ -50,4 +51,54 @@ it("opens a side thread beside the thread the click was in, or in its place", ()
   expect(open({ threadRef: sideChatRef, panelRef: null, intent: "panel" })).toBe("main");
   expect(navigated).toEqual([sideChatRef, mainRef, elsewhere, sideChatRef]);
   expect(surfaces()).toHaveLength(1);
+});
+
+it("opens panel targets in the visible tiled workspace without routing away", () => {
+  useRightPanelStore.setState(useRightPanelStore.getInitialState());
+  const tiling = useWorkspaceTilingStore.getState();
+  tiling.applyPreset("split-horizontal", mainRef);
+  tiling.setTiledActive(true);
+  try {
+    const subagent = scopeThreadRef(environmentId, ThreadId.make("agent"));
+    const navigated: unknown[] = [];
+    const open = (intent: Parameters<typeof openSideThread>[0]["intent"]) =>
+      openSideThread({
+        threadRef: subagent,
+        panelRef: mainRef,
+        intent,
+        navigate: (ref) => void navigated.push(ref),
+      });
+    expect(open("primary")).toBe("panel");
+    expect(navigated).toEqual([]);
+    expect(useWorkspaceTilingStore.getState()).toMatchObject({
+      floatingThread: subagent,
+      floatingAnchorSide: "right",
+    });
+    const sideChat = {
+      lineage: {
+        rootThreadId: mainRef.threadId,
+        sideChat: true,
+        parentThreadId: mainRef.threadId,
+        relationshipToParent: null,
+      },
+    } as const;
+    expect(resolveThreadOpenRoute(sideChatRef, sideChat)).toBeNull();
+    expect(useWorkspaceTilingStore.getState().floatingThread).toEqual(sideChatRef);
+    expect(
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, mainRef).surfaces,
+    ).toEqual([]);
+
+    expect(open("alternate")).toBe("main");
+    expect(navigated).toEqual([subagent]);
+
+    tiling.setTiledActive(false);
+    expect(useWorkspaceTilingStore.getState().floatingThread).toBeNull();
+    expect(resolveThreadOpenRoute(sideChatRef, sideChat)).toEqual(mainRef);
+    expect(
+      selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, mainRef)?.id,
+    ).toBe("thread:side-chat");
+  } finally {
+    tiling.exitSplit();
+    useRightPanelStore.setState(useRightPanelStore.getInitialState());
+  }
 });

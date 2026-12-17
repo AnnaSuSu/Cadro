@@ -3,10 +3,17 @@ import * as Schema from "effect/Schema";
 import {
   EnvironmentId,
   ProjectId,
-  PullRequestInvolvement,
   PullRequestListFilters,
   PullRequestListState,
 } from "@cadro/contracts";
+
+export const PullRequestListInvolvement = Schema.Literals([
+  "involved",
+  "all",
+  "reviewing",
+  "authored",
+]);
+export type PullRequestListInvolvement = typeof PullRequestListInvolvement.Type;
 
 export const PullRequestListSort = Schema.Literals([
   "ready",
@@ -20,7 +27,7 @@ export const PullRequestListSort = Schema.Literals([
 export type PullRequestListSort = typeof PullRequestListSort.Type;
 
 export interface PullRequestListPreferences {
-  readonly involvement: PullRequestInvolvement;
+  readonly involvement: PullRequestListInvolvement;
   readonly state: PullRequestListState;
   readonly environmentId?: EnvironmentId;
   readonly projectId?: ProjectId;
@@ -39,13 +46,13 @@ export type PullRequestListPreferencePatch = {
 };
 
 const DEFAULT_PULL_REQUEST_LIST_PREFERENCES = {
-  involvement: "all",
+  involvement: "involved",
   state: "open",
 } as const satisfies PullRequestListPreferences;
 
 const BoundedPreference = Schema.String.check(Schema.isMaxLength(200));
 export const PullRequestListPreferencesSchema = Schema.Struct({
-  involvement: PullRequestInvolvement,
+  involvement: PullRequestListInvolvement,
   state: PullRequestListState,
   environmentId: Schema.optional(EnvironmentId),
   projectId: Schema.optional(ProjectId),
@@ -63,6 +70,7 @@ const decodePullRequestListPreferences = Schema.decodeUnknownOption(
   PullRequestListPreferencesSchema,
 );
 const PULL_REQUEST_LIST_PREFERENCES_STORAGE_KEY = "t3.pullRequests.preferences";
+const PULL_REQUEST_LIST_PREFERENCES_VERSION = 2;
 type PreferenceStorage = Pick<Storage, "getItem" | "setItem">;
 
 function resolvePreferenceStorage(
@@ -98,10 +106,14 @@ export function readPullRequestListPreferences(
       PULL_REQUEST_LIST_PREFERENCES_STORAGE_KEY,
     );
     if (!raw) return DEFAULT_PULL_REQUEST_LIST_PREFERENCES;
-    const decoded = decodePullRequestListPreferences(JSON.parse(raw));
-    return decoded._tag === "Some"
-      ? pullRequestListPreferences(decoded.value)
-      : DEFAULT_PULL_REQUEST_LIST_PREFERENCES;
+    const stored: unknown = JSON.parse(raw);
+    if (typeof stored !== "object" || stored === null) return DEFAULT_PULL_REQUEST_LIST_PREFERENCES;
+    const decoded = decodePullRequestListPreferences(stored);
+    if (decoded._tag === "None") return DEFAULT_PULL_REQUEST_LIST_PREFERENCES;
+    const preferences = pullRequestListPreferences(decoded.value);
+    return preferences.involvement === "all" && !Object.hasOwn(stored, "v")
+      ? { ...preferences, involvement: "involved" }
+      : preferences;
   } catch {
     return DEFAULT_PULL_REQUEST_LIST_PREFERENCES;
   }
@@ -114,7 +126,7 @@ export function writePullRequestListPreferences(
   try {
     resolvePreferenceStorage(storage)?.setItem(
       PULL_REQUEST_LIST_PREFERENCES_STORAGE_KEY,
-      JSON.stringify(preferences),
+      JSON.stringify({ ...preferences, v: PULL_REQUEST_LIST_PREFERENCES_VERSION }),
     );
   } catch {}
 }

@@ -224,7 +224,7 @@ const resumedMcpQueryInput = {
     tools: [],
     permissionMode: "default",
     mcpServers: {
-      "cadro": {
+      cadro: {
         type: "http",
         url: "http://localhost:3773/mcp",
         headers: { Authorization: "Bearer test-mcp-credential" },
@@ -729,6 +729,50 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
     }),
   );
 
+  // A Bash call's shell leads its own group and exits at once, so its `nohup … &` job is
+  // re-parented, in the dead shell's group, before a poll records it.
+  it.effect.each([
+    { kind: "process group", detach: "setpgrp(0, 0)", job: "sleep 600" },
+    {
+      kind: "POSIX session",
+      detach: "POSIX::setsid()",
+      job: 'node -e "setTimeout(() => {}, 600000)"',
+    },
+  ])(
+    "stops an unobserved job the CLI detached into its own $kind when the session closes",
+    ({ detach, job }) =>
+      Effect.gen(function* () {
+        const cli = fakeClaudeCli(
+          [
+            'dir=$(dirname "$0")',
+            `perl -MPOSIX -e '${detach}; exec @ARGV' sh -c '${job} > "$1/alive" & echo $! > "$1/leftover.pid"' sh "$dir"`,
+            "cat > /dev/null",
+          ].join("\n"),
+        );
+        const dir = NodePath.dirname(cli);
+        NodeChildProcess.execFileSync("mkfifo", [NodePath.join(dir, "alive")]);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            try {
+              process.kill(Number(NodeFS.readFileSync(NodePath.join(dir, "leftover.pid"), "utf8")));
+            } catch {}
+            NodeFS.rmSync(dir, { recursive: true, force: true });
+          }),
+        );
+        const alive = NodeFS.createReadStream(NodePath.join(dir, "alive"));
+        const leftoverStarted = new Promise<void>((resolve) => alive.once("open", () => resolve()));
+        const leftoverStopped = new Promise<void>((resolve) =>
+          alive.once("close", () => resolve()),
+        );
+        alive.resume();
+
+        const session = yield* openFakeCli(cli).pipe(Effect.provide(realQueryRunner));
+        yield* Effect.promise(() => leftoverStarted);
+        yield* session.close;
+        yield* Effect.promise(() => leftoverStopped);
+      }),
+  );
+
   // Live clock: the job is found by polling while the CLI runs, and the CLI exits on its own.
   it.live("stops a job the CLI started in its own process group when the CLI exits", () =>
     Effect.gen(function* () {
@@ -821,7 +865,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
         yield* tracker.refresh;
         yield* tracker.refresh;
         assert.deepStrictEqual(
-          (yield* tracker.leftovers).map((row) => row.pid),
+          (yield* tracker.leftovers).tracked.map((row) => row.pid),
           [1300],
         );
       });
@@ -861,7 +905,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
         yield* Fiber.join(newer);
         read = Effect.succeed([processRow(1200, 1, 1), processRow(1300, 1, 2)]);
         assert.deepStrictEqual(
-          (yield* tracker.leftovers).map((row) => row.pid).toSorted(byNumber),
+          (yield* tracker.leftovers).tracked.map((row) => row.pid).toSorted(byNumber),
           [1200, 1300],
         );
       });
@@ -971,7 +1015,12 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
         Effect.gen(function* () {
           const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
           return ChildProcessSpawner.make((command) => {
-            if (command._tag === "StandardCommand" && command.command === "ps") listings += 1;
+            if (
+              command._tag === "StandardCommand" &&
+              command.command === "ps" &&
+              command.args.includes("-A")
+            )
+              listings += 1;
             return spawner.spawn(command);
           });
         }),
@@ -1225,7 +1274,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
       const cli = fakeClaudeCli(
         [
           'dir=$(dirname "$0")',
-          `printf '%s' "$${PortScanner.AGENT_THREAD_ENV}" > "$dir/thread"`,
+          `printf '%s %s' "$${PortScanner.AGENT_THREAD_ENV}" "$CLAUDE_CODE_TASK_LIST_ID" > "$dir/thread"`,
           "cat > /dev/null",
         ].join("\n"),
       );
@@ -1242,7 +1291,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
       });
 
       const session = yield* openFakeCli(cli);
-      assert.equal(yield* Effect.promise(() => threadRead), "thread-fake-cli");
+      assert.equal(yield* Effect.promise(() => threadRead), "thread-fake-cli thread-fake-cli");
       assert.equal(runningAgents, 1);
       yield* session.close;
       yield* Effect.promise(() => agentReleased);

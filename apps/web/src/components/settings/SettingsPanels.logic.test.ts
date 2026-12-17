@@ -11,25 +11,28 @@ import {
   failAutoSettleDaysField,
   getChangedBrowserSettingLabels,
   hasChangedBackgroundActivitySettings,
+  resolveBackgroundActivityProfileOption,
   syncAutoSettleDaysField,
 } from "./SettingsPanels.logic";
 
 describe("background activity settings restore", () => {
-  it("detects legacy interval values even when the structured setting is at its default", () => {
+  it("ignores legacy provider intervals but still recognizes custom Git intervals", () => {
+    const legacy = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerHealthRefreshInterval: Duration.minutes(7),
+      backgroundActivity: {
+        schemaVersion: 1 as const,
+        profile: "custom" as const,
+        baseProfile: "balanced" as const,
+        overrides: { providerHealthRefreshInterval: Duration.minutes(5) },
+      },
+    };
+    expect(resolveBackgroundActivityProfileOption(legacy)).toBe("balanced");
+    expect(hasChangedBackgroundActivitySettings(legacy)).toBe(false);
     expect(
       hasChangedBackgroundActivitySettings({
-        backgroundActivity: DEFAULT_UNIFIED_SETTINGS.backgroundActivity,
-        backgroundActivityProfile: DEFAULT_UNIFIED_SETTINGS.backgroundActivityProfile,
+        ...DEFAULT_UNIFIED_SETTINGS,
         automaticGitFetchInterval: Duration.seconds(45),
-        providerHealthRefreshInterval: DEFAULT_UNIFIED_SETTINGS.providerHealthRefreshInterval,
-      }),
-    ).toBe(true);
-    expect(
-      hasChangedBackgroundActivitySettings({
-        backgroundActivity: DEFAULT_UNIFIED_SETTINGS.backgroundActivity,
-        backgroundActivityProfile: DEFAULT_UNIFIED_SETTINGS.backgroundActivityProfile,
-        automaticGitFetchInterval: DEFAULT_UNIFIED_SETTINGS.automaticGitFetchInterval,
-        providerHealthRefreshInterval: Duration.minutes(7),
       }),
     ).toBe(true);
     expect(hasChangedBackgroundActivitySettings(DEFAULT_UNIFIED_SETTINGS)).toBe(false);

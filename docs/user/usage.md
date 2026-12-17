@@ -136,7 +136,7 @@ Claude resets are not available when the server runs on macOS, where Claude keep
 Keychain. On narrow screens, numbered rows below
 the bar show each account's quota, countdown, and credits. Tap a row to open its details.
 
-The same account signed in on more than one environment, or reported by a hub as well, counts once.
+Accounts with a shared identity across environments or hubs count once.
 Filter with the environment dropdown to see what a single machine has.
 
 When a Claude or Codex account has no overall weekly quota left, its pooled session contribution
@@ -175,6 +175,9 @@ Cursor endpoint, use an explicit `CURSOR_AUTH_TOKEN` for limits.
 Grok reports the remaining subscription allowance and reset time for its current billing period
 after signing in with `grok login`. Explicit `XAI_API_KEY` connections and custom authentication
 or endpoint configurations do not report subscription limits.
+
+For Google sign-ins, Antigravity 1.5.22 or newer reports separate Gemini and Claude/GPT five-hour
+and weekly limits through `agy usage`. The same Google account can appear once per environment.
 
 Muse Code reports its session and weekly windows and its tier once the Muse CLI has run in a thread.
 Until then it shows no limits. Readings are not kept across a server restart.

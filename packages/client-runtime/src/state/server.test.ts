@@ -10,6 +10,7 @@ import {
   UsageLimitSourceId,
   type ServerConfig,
   type ServerConfigStreamEvent,
+  type ServerLifecycleLegacyThreadMigrationPayload,
   type ServerLifecycleStreamEvent,
   type ServerLifecycleWelcomePayload,
   type ServerSelfUpdateOutcome,
@@ -74,6 +75,7 @@ import {
   runDesktopCommitWithReconnectObserver,
 } from "./server.ts";
 import { errorDisplayMessage, errorI18nMessage } from "../errors/translatable.ts";
+import { bumpMcpGatewayRevision } from "./mcpGatewayRevision.ts";
 import { runAtomCommand } from "./runtime.ts";
 import { applyServerConfigProjection } from "./serverConfigProjection.ts";
 
@@ -452,7 +454,8 @@ const makeConfigPersistenceHarness = Effect.fn("test.makeConfigPersistenceHarnes
     loadThread: () => Effect.succeedNone,
     saveThread: () => Effect.void,
     removeThread: () => Effect.void,
-    loadServerConfig: () => Effect.succeedSome(CONFIG),
+    loadServerConfig: () =>
+      Effect.succeedSome({ ...CONFIG, keybindingsConfigPath: "/cached/keybindings.json" }),
     saveServerConfig,
     loadVcsRefs: () => Effect.succeedNone,
     saveVcsRefs: () => Effect.void,
@@ -1365,68 +1368,71 @@ describe("server state projection", () => {
     expect(record(fetched, claude, true, [])).toEqual([]);
   });
 
-  it.effect("starts from cached configuration and persists the live projection", () =>
-    Effect.gen(function* () {
-      const events = yield* Queue.unbounded<ServerConfigStreamEvent>();
-      const client = {
-        [WS_METHODS.subscribeServerConfig]: () => Stream.fromQueue(events),
-      } as unknown as WsRpcProtocolClient;
-      const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
-        target: TARGET,
-        state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
-        session: yield* SubscriptionRef.make(Option.some(session(client))),
-        prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
-        connect: Effect.void,
-        disconnect: Effect.void,
-        retryNow: Effect.void,
-      } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
-      const savedConfigs = yield* Queue.unbounded<ServerConfig>();
-      const cache = Persistence.EnvironmentCacheStore.of({
-        loadShell: () => Effect.succeedNone,
-        saveShell: () => Effect.void,
-        loadThread: () => Effect.succeedNone,
-        saveThread: () => Effect.void,
-        removeThread: () => Effect.void,
-        loadServerConfig: () => Effect.succeedSome(CONFIG),
-        saveServerConfig: (_environmentId, config) => Queue.offer(savedConfigs, config),
-        loadVcsRefs: () => Effect.succeedNone,
-        saveVcsRefs: () => Effect.void,
-        removeVcsRefs: () => Effect.void,
-        clearVcsRefs: () => Effect.void,
-        clear: () => Effect.void,
-      });
+  it.effect.each([true, false])(
+    "starts from cached configuration and writes only a changed live projection (changed: %s)",
+    (changed) =>
+      Effect.gen(function* () {
+        const events = yield* Queue.unbounded<ServerConfigStreamEvent>();
+        const client = {
+          [WS_METHODS.subscribeServerConfig]: () => Stream.fromQueue(events),
+        } as unknown as WsRpcProtocolClient;
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target: TARGET,
+          state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+          session: yield* SubscriptionRef.make(Option.some(session(client))),
+          prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+        const savedConfigs = yield* Queue.unbounded<ServerConfig>();
+        const cache = Persistence.EnvironmentCacheStore.of({
+          loadShell: () => Effect.succeedNone,
+          saveShell: () => Effect.void,
+          loadThread: () => Effect.succeedNone,
+          saveThread: () => Effect.void,
+          removeThread: () => Effect.void,
+          loadServerConfig: () => Effect.succeedSome(CONFIG),
+          saveServerConfig: (_environmentId, config) => Queue.offer(savedConfigs, config),
+          loadVcsRefs: () => Effect.succeedNone,
+          saveVcsRefs: () => Effect.void,
+          removeVcsRefs: () => Effect.void,
+          clearVcsRefs: () => Effect.void,
+          clear: () => Effect.void,
+        });
 
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const state = yield* makeEnvironmentServerConfigState({}).pipe(
-            Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
-            Effect.provideService(Persistence.EnvironmentCacheStore, cache),
-          );
-          expect(Option.getOrThrow(yield* SubscriptionRef.get(state)).config).toBe(CONFIG);
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const state = yield* makeEnvironmentServerConfigState({}).pipe(
+              Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+              Effect.provideService(Persistence.EnvironmentCacheStore, cache),
+            );
+            expect(Option.getOrThrow(yield* SubscriptionRef.get(state)).config).toBe(CONFIG);
 
-          const providers: ServerConfig["providers"] = [];
-          yield* Queue.offer(events, {
-            version: 1,
-            type: "providerStatuses",
-            payload: { providers },
-          });
-          const projected = yield* SubscriptionRef.changes(state).pipe(
-            Stream.filter((value) =>
-              Option.match(value, {
-                onNone: () => false,
-                onSome: (projection) => projection.latestEvent.type === "providerStatuses",
-              }),
-            ),
-            Stream.runHead,
-          );
-          expect(Option.getOrThrow(Option.getOrThrow(projected)).config.providers).toEqual(
-            providers,
-          );
-        }),
-      );
+            const live = changed
+              ? { ...CONFIG, keybindingsConfigPath: "/live/keybindings.json" }
+              : CONFIG;
+            yield* Queue.offer(events, snapshotEvent(live));
+            const projected = yield* SubscriptionRef.changes(state).pipe(
+              Stream.filter((value) =>
+                Option.match(value, {
+                  onNone: () => false,
+                  onSome: (projection) => projection.source === "live",
+                }),
+              ),
+              Stream.runHead,
+            );
+            expect(Option.getOrThrow(Option.getOrThrow(projected)).config).toEqual(live);
+          }),
+        );
 
-      expect((yield* Queue.take(savedConfigs)).providers).toEqual([]);
-    }),
+        const saved = yield* Queue.poll(savedConfigs);
+        if (changed) {
+          expect(Option.getOrThrow(saved).keybindingsConfigPath).toBe("/live/keybindings.json");
+        } else {
+          expect(Option.isNone(saved)).toBe(true);
+        }
+      }),
   );
 
   it.effect("shows a reported stall but never caches it", () =>
@@ -1477,7 +1483,11 @@ describe("server state projection", () => {
           yield* Queue.offer(events, {
             version: 1,
             type: "snapshot",
-            config: { ...CONFIG, lastEventLoopStall },
+            config: {
+              ...CONFIG,
+              keybindingsConfigPath: "/live/keybindings.json",
+              lastEventLoopStall,
+            },
           });
           const projected = yield* SubscriptionRef.changes(state).pipe(
             Stream.filter((value) =>
@@ -1983,5 +1993,358 @@ describe("resource telemetry history", () => {
           vi.useRealTimers();
         }
       }),
+  );
+});
+
+describe("shared server lifecycle stream", () => {
+  it.effect(
+    "opens one subscribeServerLifecycle stream per environment for welcome, updateOutcome, and legacyThreadMigration",
+    () =>
+      Effect.gen(function* () {
+        let subscribeCalls = 0;
+        const firstEvents = yield* Queue.unbounded<ServerLifecycleStreamEvent>();
+        const secondEvents = yield* Queue.unbounded<ServerLifecycleStreamEvent>();
+        const firstSubscribed = yield* Deferred.make<void>();
+        const secondSubscribed = yield* Deferred.make<void>();
+        const firstClient = {
+          [WS_METHODS.subscribeServerLifecycle]: () => {
+            subscribeCalls += 1;
+            return Stream.fromEffect(Deferred.succeed(firstSubscribed, undefined)).pipe(
+              Stream.drain,
+              Stream.concat(Stream.fromQueue(firstEvents)),
+            );
+          },
+        } as unknown as WsRpcProtocolClient;
+        const secondClient = {
+          [WS_METHODS.subscribeServerLifecycle]: () => {
+            subscribeCalls += 1;
+            return Stream.fromEffect(Deferred.succeed(secondSubscribed, undefined)).pipe(
+              Stream.drain,
+              Stream.concat(Stream.fromQueue(secondEvents)),
+            );
+          },
+        } as unknown as WsRpcProtocolClient;
+        const firstSession = session(firstClient);
+        const secondSession = session(secondClient);
+        const supervisorSession = yield* SubscriptionRef.make(Option.some(firstSession));
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target: TARGET,
+          state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+            ...AVAILABLE_CONNECTION_STATE,
+            phase: "connected",
+          }),
+          session: supervisorSession,
+          prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        });
+        const environments = EnvironmentRegistry.EnvironmentRegistry.of({
+          run: (_id, effect) =>
+            Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          followStream: (_id, stream) =>
+            Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        } as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+        const runtime = Atom.runtime(
+          Layer.merge(
+            Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environments),
+            Layer.succeed(Persistence.EnvironmentCacheStore, {
+              loadServerConfig: () => Effect.succeedNone,
+            } as unknown as Persistence.EnvironmentCacheStore["Service"]),
+          ),
+        );
+        const atoms = createServerEnvironmentAtoms(runtime, {
+          initialConfigValueAtom: () => Atom.make(CONFIG),
+        });
+
+        const firstWelcome = {
+          environment: {} as ServerLifecycleWelcomePayload["environment"],
+          cwd: "/first",
+          projectName: "first",
+        } as ServerLifecycleWelcomePayload;
+        const secondWelcome = {
+          environment: {} as ServerLifecycleWelcomePayload["environment"],
+          cwd: "/second",
+          projectName: "second",
+        } as ServerLifecycleWelcomePayload;
+        const outcome: ServerSelfUpdateOutcome = {
+          id: "update-1",
+          fromVersion: "0.0.30",
+          targetVersion: "0.0.31",
+          status: "rolled-back",
+          reason: "prepared-timeout",
+        };
+        const migration: ServerLifecycleLegacyThreadMigrationPayload = {
+          status: "running",
+          totalThreadCount: 4,
+        };
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (value) =>
+              Effect.sync(() => value.dispose()),
+            );
+            const target = { environmentId: TARGET.environmentId, input: {} };
+            const welcomeAtom = atoms.welcome(target);
+            const outcomeAtom = atoms.updateOutcome(target);
+            const migrationAtom = atoms.legacyThreadMigration(target);
+
+            yield* AtomRegistry.mount(registry, welcomeAtom);
+            yield* AtomRegistry.mount(registry, outcomeAtom);
+            yield* AtomRegistry.mount(registry, migrationAtom);
+            yield* Deferred.await(firstSubscribed);
+            expect(subscribeCalls).toBe(1);
+
+            let welcomeNotifications = 0;
+            const unwatchWelcome = registry.subscribe(welcomeAtom, () => {
+              welcomeNotifications += 1;
+            });
+            yield* Effect.addFinalizer(() => Effect.sync(unwatchWelcome));
+
+            const awaitMatch = <A, E>(
+              atom: Atom.Atom<AsyncResult.AsyncResult<A, E>>,
+              predicate: (result: AsyncResult.AsyncResult<A, E>) => boolean,
+            ) =>
+              AtomRegistry.toStream(registry, atom).pipe(
+                Stream.filter(predicate),
+                Stream.runHead,
+                Effect.map(Option.getOrThrow),
+              );
+
+            const welcomeReceived = yield* awaitMatch(
+              welcomeAtom,
+              (result) => AsyncResult.isSuccess(result) && result.value === firstWelcome,
+            ).pipe(Effect.forkChild);
+            const outcomeReceived = yield* awaitMatch(
+              outcomeAtom,
+              (result) => AsyncResult.isSuccess(result) && result.value === outcome,
+            ).pipe(Effect.forkChild);
+            const migrationReceived = yield* awaitMatch(
+              migrationAtom,
+              (result) => AsyncResult.isSuccess(result) && result.value === migration,
+            ).pipe(Effect.forkChild);
+
+            yield* Queue.offer(firstEvents, {
+              version: 1,
+              sequence: 1,
+              type: "welcome",
+              payload: firstWelcome,
+            });
+            expect(AsyncResult.getOrElse(yield* Fiber.join(welcomeReceived), () => null)).toBe(
+              firstWelcome,
+            );
+            const welcomeNotificationsAfterWelcome = welcomeNotifications;
+
+            yield* Queue.offer(firstEvents, {
+              version: 1,
+              sequence: 2,
+              type: "ready",
+              payload: {
+                at: "2026-08-01T00:00:00.000Z",
+                environment: {} as ServerLifecycleWelcomePayload["environment"],
+                updateOutcome: outcome,
+              },
+            });
+            yield* Queue.offer(firstEvents, {
+              version: 1,
+              sequence: 3,
+              type: "legacyThreadMigration",
+              payload: migration,
+            });
+
+            expect(AsyncResult.getOrElse(yield* Fiber.join(outcomeReceived), () => null)).toBe(
+              outcome,
+            );
+            expect(AsyncResult.getOrElse(yield* Fiber.join(migrationReceived), () => null)).toBe(
+              migration,
+            );
+            expect(welcomeNotifications).toBe(welcomeNotificationsAfterWelcome);
+            expect(subscribeCalls).toBe(1);
+
+            const cleared = yield* awaitMatch(welcomeAtom, AsyncResult.isInitial).pipe(
+              Effect.forkChild,
+            );
+            yield* SubscriptionRef.set(supervisorSession, Option.some(secondSession));
+            yield* Deferred.await(secondSubscribed);
+            yield* Fiber.join(cleared);
+            expect(subscribeCalls).toBe(2);
+
+            const reconnectedWelcome = yield* awaitMatch(
+              welcomeAtom,
+              (result) => AsyncResult.isSuccess(result) && result.value === secondWelcome,
+            ).pipe(Effect.forkChild);
+            yield* Queue.offer(firstEvents, {
+              version: 1,
+              sequence: 4,
+              type: "welcome",
+              payload: { ...firstWelcome, cwd: "/stale" },
+            });
+            yield* Queue.offer(secondEvents, {
+              version: 1,
+              sequence: 1,
+              type: "welcome",
+              payload: secondWelcome,
+            });
+            expect(AsyncResult.getOrElse(yield* Fiber.join(reconnectedWelcome), () => null)).toBe(
+              secondWelcome,
+            );
+          }),
+        );
+      }),
+  );
+});
+
+describe("MCP gateway and icon query inputs", () => {
+  it.effect(
+    "preserves mcpGatewayServers and mcpServerIcons triggers alongside the shared lifecycle stream",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let lifecycleCalls = 0;
+          let gatewayCalls = 0;
+          let iconCalls = 0;
+          const client = {
+            [WS_METHODS.subscribeServerConfig]: () => Stream.never,
+            [WS_METHODS.subscribeServerLifecycle]: () => {
+              lifecycleCalls += 1;
+              return Stream.never;
+            },
+            [WS_METHODS.mcpGatewayServers]: () =>
+              Effect.sync(() => {
+                gatewayCalls += 1;
+                return { enabled: true, servers: [] };
+              }),
+            [WS_METHODS.mcpServerIcons]: () =>
+              Effect.sync(() => {
+                iconCalls += 1;
+                return { icons: {} };
+              }),
+            [WS_METHODS.mcpGatewaySignInComplete]: () => Effect.succeed({ signedIn: true }),
+          } as unknown as WsRpcProtocolClient;
+          const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+            target: TARGET,
+            state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+              ...AVAILABLE_CONNECTION_STATE,
+              phase: "connected",
+            }),
+            session: yield* SubscriptionRef.make(Option.some(session(client))),
+            prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+            connect: Effect.void,
+            disconnect: Effect.void,
+            retryNow: Effect.void,
+          });
+          const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (_id, effect) =>
+            Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+          const runStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["runStream"] = (
+            _id,
+            stream,
+          ) =>
+            Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+          const environments = EnvironmentRegistry.EnvironmentRegistry.of({
+            run,
+            runStream,
+            followStream: runStream,
+            stateChanges: () => Stream.never,
+            retryNow: () => Effect.void,
+          } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+          const runtime = Atom.runtime(
+            Layer.mergeAll(
+              Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environments),
+              Layer.succeed(RpcPermissionGuard, { authorize: () => Effect.void }),
+              Layer.succeed(Persistence.EnvironmentCacheStore, {
+                loadServerConfig: () => Effect.succeedNone,
+              } as unknown as Persistence.EnvironmentCacheStore["Service"]),
+            ),
+          );
+          const baseConfig = {
+            ...CONFIG,
+            settings: {
+              defaultAutoPull: false,
+              mcpGatewayEnabled: true,
+              mcpServers: {
+                linear: {
+                  enabled: true,
+                  transport: { type: "http", url: "https://mcp.linear.app/v1" },
+                },
+              },
+            },
+          } as unknown as ServerConfig;
+          const configAtom = Atom.make<ServerConfig | null>(baseConfig).pipe(Atom.keepAlive);
+          const atoms = createServerEnvironmentAtoms(runtime, {
+            initialConfigValueAtom: () => configAtom,
+          });
+          const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (value) =>
+            Effect.sync(() => value.dispose()),
+          );
+
+          const gatewayAtom = atoms.mcpGatewayServers({
+            environmentId: TARGET.environmentId,
+            input: {},
+          });
+          const iconsAtom = atoms.mcpServerIcons({
+            environmentId: TARGET.environmentId,
+            input: {},
+          });
+          const unmounts = [
+            registry.mount(atoms.welcome({ environmentId: TARGET.environmentId, input: {} })),
+            registry.mount(atoms.updateOutcome({ environmentId: TARGET.environmentId, input: {} })),
+            registry.mount(
+              atoms.legacyThreadMigration({ environmentId: TARGET.environmentId, input: {} }),
+            ),
+            registry.mount(gatewayAtom),
+            registry.mount(iconsAtom),
+          ];
+          yield* Effect.addFinalizer(() => Effect.sync(() => unmounts.forEach((u) => u())));
+
+          yield* AtomRegistry.getResult(registry, gatewayAtom, { suspendOnWaiting: true });
+          yield* AtomRegistry.getResult(registry, iconsAtom, { suspendOnWaiting: true });
+          expect(lifecycleCalls).toBe(1);
+          expect(gatewayCalls).toBe(1);
+          expect(iconCalls).toBe(1);
+
+          // Changing an MCP HTTP server URL refreshes both gateway servers and server icons.
+          registry.set(configAtom, {
+            ...baseConfig,
+            settings: {
+              ...baseConfig.settings,
+              mcpServers: {
+                linear: {
+                  enabled: true,
+                  transport: { type: "http", url: "https://mcp.linear.app/v2" },
+                },
+              },
+            },
+          } as unknown as ServerConfig);
+          yield* AtomRegistry.getResult(registry, gatewayAtom, { suspendOnWaiting: true });
+          yield* AtomRegistry.getResult(registry, iconsAtom, { suspendOnWaiting: true });
+          expect(gatewayCalls).toBe(2);
+          expect(iconCalls).toBe(2);
+
+          // Unrelated settings changes leave mcpServerIcons untouched.
+          registry.set(configAtom, {
+            ...baseConfig,
+            settings: {
+              ...baseConfig.settings,
+              defaultAutoPull: true,
+              mcpServers: {
+                linear: {
+                  enabled: true,
+                  transport: { type: "http", url: "https://mcp.linear.app/v2" },
+                },
+              },
+            },
+          } as unknown as ServerConfig);
+          yield* AtomRegistry.getResult(registry, gatewayAtom, { suspendOnWaiting: true });
+          expect(iconCalls).toBe(2);
+
+          // Bumping mcpGatewayRevision (as sign-in completion / sign-out does) refreshes both queries.
+          bumpMcpGatewayRevision(registry, TARGET.environmentId);
+          yield* AtomRegistry.getResult(registry, gatewayAtom, { suspendOnWaiting: true });
+          yield* AtomRegistry.getResult(registry, iconsAtom, { suspendOnWaiting: true });
+          expect(gatewayCalls).toBe(4);
+          expect(iconCalls).toBe(3);
+          expect(lifecycleCalls).toBe(1);
+        }),
+      ),
   );
 });

@@ -62,3 +62,23 @@ it.effect("restores line counts when visible PR batches change", () =>
     expect(yield* cache.load(other, key)).toEqual(Option.none());
   }).pipe(Effect.provideService(EnvironmentQueryStore, store())),
 );
+
+it.effect("restores separate line counts for a repository's mirrors", () =>
+  Effect.gen(function* () {
+    const cache = persistPullRequestStats();
+    const ref = { projectId: ProjectId.make("project"), repository: "owner/repo", number: 1 };
+    const github = { ...ref, host: "GITHUB.COM" };
+    const gitlab = { ...ref, host: "gitlab.com" };
+    const githubStat = { ...github, host: "github.com", additions: 42, deletions: 3 };
+    const gitlabStat = { ...gitlab, additions: 7, deletions: 1 };
+    yield* cache.save(env, JSON.stringify(["stats", { refs: [github, gitlab] }]), {
+      stats: [githubStat, gitlabStat],
+    });
+    expect(yield* cache.load(env, JSON.stringify(["stats", { refs: [gitlab] }]))).toEqual(
+      Option.some({ stats: [gitlabStat] }),
+    );
+    expect(yield* cache.load(env, JSON.stringify(["stats", { refs: [github] }]))).toEqual(
+      Option.some({ stats: [githubStat] }),
+    );
+  }).pipe(Effect.provideService(EnvironmentQueryStore, store())),
+);

@@ -38,6 +38,7 @@ import {
   resolveSidebarDropVerb,
   groupSidebarThreadsByProject,
   resolveSidebarFolderDot,
+  resolveSidebarProjectDropPlan,
   sidebarFolderExpansionKeys,
   withoutRemovedCheckout,
 } from "./Sidebar.logic";
@@ -48,6 +49,7 @@ import {
   sortPinnedThreadsByOrderKey,
 } from "@cadro/client-runtime/state/thread-sort";
 import { resolveProjectExpanded } from "../uiStateStore";
+import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
 import { threadSearchMatchKey } from "@cadro/client-runtime/state/thread-search";
 import { EnvironmentId, ProjectId, ProviderInstanceId, RunId, ThreadId } from "@cadro/contracts";
 
@@ -1669,6 +1671,84 @@ describe("sidebarFolderExpansionKeys", () => {
     expect(resolveProjectExpanded({}, keys)).toBe(true);
     expect(resolveProjectExpanded({ [cwdKey]: false }, keys)).toBe(false);
     expect(resolveProjectExpanded({ [keys[0]!]: true, [cwdKey]: false }, keys)).toBe(true);
+  });
+});
+
+describe("resolveSidebarProjectDropPlan", () => {
+  const remote = EnvironmentId.make("environment-remote");
+  const destination = ProjectId.make("destination");
+  const localThread = makeThread();
+  const remoteThread = makeThread({ id: ThreadId.make("remote"), environmentId: remote });
+  const folder = (overrides: Partial<Project> = {}) =>
+    buildSidebarProjectSnapshots({
+      projects: [makeProject({ id: destination, ...overrides })],
+      settings: { sidebarProjectGroupingMode: "separate", sidebarProjectGroupingOverrides: {} },
+      primaryEnvironmentId: localEnvironmentId,
+      resolveEnvironmentLabel: () => null,
+    })[0]!;
+  const target = folder();
+  const plan = (
+    threads: readonly Thread[],
+    targetGroup = target,
+    canMoveInEnvironment: (environmentId: EnvironmentId) => boolean = () => true,
+  ) => resolveSidebarProjectDropPlan({ threads, targetGroup, canMoveInEnvironment });
+
+  it("moves to a different project and rejects the current folder", () => {
+    expect(plan([localThread])).toEqual({
+      targetGroup: target,
+      moves: [{ thread: localThread, target: { type: "project", projectId: destination } }],
+    });
+    expect(plan([makeThread({ projectId: destination })])).toBeNull();
+  });
+
+  it("requires a different scratch project on the thread's own environment", () => {
+    const scratch = folder({ isScratch: true });
+    expect(plan([localThread], scratch)?.moves).toEqual([
+      { thread: localThread, target: { type: "scratch" } },
+    ]);
+    expect(plan([makeThread({ projectId: destination })], scratch)).toBeNull();
+    expect(plan([remoteThread], scratch)).toBeNull();
+  });
+
+  it("rejects missing permissions, archived destinations, other environments and subagents", () => {
+    expect(plan([localThread], target, () => false)).toBeNull();
+    expect(plan([localThread], folder({ archivedAt: "2026-03-09T10:00:00.000Z" }))).toBeNull();
+    expect(plan([remoteThread])).toBeNull();
+    const subagent = makeThread({
+      id: ThreadId.make("child"),
+      lineage: {
+        rootThreadId: localThread.id,
+        parentThreadId: localThread.id,
+        relationshipToParent: "subagent",
+      },
+    });
+    expect(plan([subagent])).toBeNull();
+  });
+
+  it("resolves grouped destinations per environment and keeps only movable selections", () => {
+    const otherId = ProjectId.make("remote-destination");
+    const other = folder({ id: otherId, environmentId: remote });
+    const grouped = {
+      ...target,
+      memberProjects: [...target.memberProjects, ...other.memberProjects],
+      memberProjectRefs: [...target.memberProjectRefs, ...other.memberProjectRefs],
+    };
+    const threads = [localThread, remoteThread];
+    const moves = [
+      { thread: localThread, target: { type: "project", projectId: destination } },
+      { thread: remoteThread, target: { type: "project", projectId: otherId } },
+    ];
+    expect(plan(threads, grouped)?.moves).toEqual(moves);
+    expect(plan(threads, grouped, (id) => id === remote)?.moves).toEqual([moves[1]]);
+    expect(plan([localThread, makeThread({ projectId: destination })])?.moves).toEqual([moves[0]]);
+    expect(
+      plan(threads, {
+        ...grouped,
+        memberProjects: grouped.memberProjects.map((member) =>
+          member.environmentId === remote ? { ...member, archivedAt: member.createdAt } : member,
+        ),
+      })?.moves,
+    ).toEqual([moves[0]]);
   });
 });
 

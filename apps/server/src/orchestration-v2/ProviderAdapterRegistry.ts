@@ -98,9 +98,7 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
               openSession: (input) => {
                 const open = Effect.gen(function* () {
                   if (!adapter.checksVersionAtHandshake) {
-                    let refused = yield* refuseBroken(yield* instance.snapshot.getSnapshot);
-                    // The last probe may predate an update, so look again before refusing.
-                    if (refused) refused = yield* refuseBroken(yield* instance.snapshot.refresh);
+                    const refused = yield* refuseBroken(yield* instance.snapshot.getSnapshot);
                     if (refused) return yield* refused;
                   }
                   if (!auth) return yield* adapter.openSession(input);

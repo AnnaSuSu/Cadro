@@ -26,6 +26,7 @@ import {
   type CommandPaletteActionItem,
   type CommandPaletteSubmenuItem,
 } from "./CommandPalette.logic";
+import { useOpenWorkspaceThreadInSplit } from "./workspace/workspaceTilingNavigation";
 import type { ThreadActionMenuId } from "./threadActionMenu.logic";
 
 const ICONS: Record<string, LucideIcon> = {
@@ -61,7 +62,8 @@ export function useCommandPaletteThreadActions(input: {
   readonly threadRef: ScopedThreadRef | null;
   readonly projectCwd: string | null;
 }): Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> {
-  const { readMenu } = useThreadActionMenu({ ...input, canShareWithGuest: false });
+  const onOpenInSplit = useOpenWorkspaceThreadInSplit();
+  const { readMenu } = useThreadActionMenu({ ...input, canShareWithGuest: false, onOpenInSplit });
   const menu = readMenu();
   if (!menu) return [];
 

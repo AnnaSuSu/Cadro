@@ -237,6 +237,7 @@ export function ThreadRouteView({
 
   return (
     <SidebarInset
+      data-workspace-tiling-surface={background ? undefined : ""}
       className="h-svh min-h-0 overflow-hidden overscroll-y-none md:h-dvh"
       hidden={presentation === "hidden"}
       inert={background}

@@ -8,6 +8,7 @@ import { T, useGT } from "gt-react";
 import { NumberField, NumberFieldGroup, NumberFieldInput } from "../ui/number-field";
 import { Switch } from "../ui/switch";
 import { commitNumberFieldOnEnter } from "./commitNumberFieldOnEnter";
+import { McpGatewayRow } from "./McpGatewayRow";
 import { ScopedSwitch } from "./ScopedSwitch";
 import {
   SettingResetButton,
@@ -34,6 +35,7 @@ export function LabsSettingsPanel() {
         <WorkflowsRow />
         <WorkflowSkippedRunsRow />
         <PromptSuggestionsRow />
+        <McpGatewayRow id="mcp-gateway-beta" />
         <SimlockHostsRow />
         <FastWorktreeCheckoutRow />
       </SettingsSection>

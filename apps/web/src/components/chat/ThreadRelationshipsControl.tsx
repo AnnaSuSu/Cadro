@@ -700,7 +700,7 @@ export function ThreadRelationshipsPanel(props: {
       scopeThreadRef(props.environmentId, threadId),
       graph.nodes.get(threadId)?.thread ?? null,
     );
-    if (routeRef.threadId === ref.threadId) return;
+    if (!routeRef || routeRef.threadId === ref.threadId) return;
     void navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(routeRef),

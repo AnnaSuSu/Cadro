@@ -81,6 +81,7 @@ import type { RunStopPresentation } from "@cadro/client-runtime/state/thread-exe
 import { Atom } from "effect/reactivity";
 import { environmentThreadDetails } from "../../state/threads";
 import { type SideThreadOpenIntent, sideThreadKindOf } from "@cadro/client-runtime/side-thread";
+import { useWorkspaceTilingStore } from "../../workspaceTilingStore";
 import { openSideThread, resolveThreadOpenRoute } from "../../lib/sideChatPane";
 import type { useLocalDispatchState } from "./useLocalDispatchState";
 const RELATED_THREAD_SHELL_WAIT_MS = 1_000;
@@ -490,7 +491,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       return;
     }
     const routeRef = resolveThreadOpenRoute(threadRef, shell);
-    if (scopedThreadKey(routeRef) === routeThreadKey) return;
+    if (!routeRef || scopedThreadKey(routeRef) === routeThreadKey) return;
     void navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(routeRef),
@@ -611,7 +612,12 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
           stopDisabled: runIsLive || !canOperateThread || isStoppingBackgroundWork,
           stopping: isStoppingBackgroundWork,
           onStop: handleStopBackgroundWorkStable,
-          onOpenThread: onOpenRelatedThreadStable,
+          onOpenThread: (threadId) =>
+            onOpenRelatedThreadStable(
+              threadId,
+              environmentId,
+              useWorkspaceTilingStore.getState().tiledActive ? "primary" : undefined,
+            ),
         },
         messages,
       )

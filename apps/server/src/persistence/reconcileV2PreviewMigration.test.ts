@@ -32,6 +32,8 @@ describe("V2 preview upgrade", () => {
       const sql = yield* SqlClient.SqlClient;
       yield* seedPreview;
       const imports = yield* sql`SELECT * FROM orchestration_v2_legacy_imports`;
+      const receiptIndex = sql`SELECT name FROM sqlite_master WHERE name = 'idx_orch_command_receipts_sequence'`;
+      assert.deepStrictEqual(yield* receiptIndex, [{ name: "idx_orch_command_receipts_sequence" }]);
       assert.deepStrictEqual(yield* runMigrations(), [
         [53, "PullRequestFilesViewed"],
         [54, "ProjectionThreadsAutoSettleDisabledAt"],
@@ -99,7 +101,9 @@ describe("V2 preview upgrade", () => {
         [117, "WorkflowMailSender"],
         [118, "WorkflowPools"],
         [119, "RetireThreadSettlement"],
+        [120, "DropCommandReceiptSequenceIndex"],
       ]);
+      assert.deepStrictEqual(yield* receiptIndex, []);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
       const history = yield* sql<{ readonly migration_id: number; readonly name: string }>`
@@ -241,6 +245,7 @@ describe("V2 preview upgrade", () => {
         [117, "WorkflowMailSender"],
         [118, "WorkflowPools"],
         [119, "RetireThreadSettlement"],
+        [120, "DropCommandReceiptSequenceIndex"],
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );

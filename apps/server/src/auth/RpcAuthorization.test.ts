@@ -166,6 +166,45 @@ describe("RPC scope middleware", () => {
   );
 });
 
+it.effect("requires thread operation scope to change a workspace", () =>
+  Effect.gen(function* () {
+    const method = WS_METHODS.threadsMoveWorkspace;
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof method> => tag !== method,
+      ),
+    );
+    const input = {
+      threadId: ThreadId.make("workspace-thread"),
+      target: { type: "scratch" },
+    } as const;
+    const result = { projectId: ProjectId.make("scratch"), cwd: "/scratch/workspace-thread" };
+    const handled: Array<typeof input.threadId> = [];
+    const handler = group.toLayerHandler(method, ({ threadId }) =>
+      Effect.sync(() => {
+        handled.push(threadId);
+        return result;
+      }),
+    );
+    const clientWith = (
+      scope: typeof AuthOrchestrationReadScope | typeof AuthOrchestrationOperateScope,
+    ) =>
+      RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handler, RpcAuthorization.layer([scope]))),
+      );
+
+    const reader = yield* clientWith(AuthOrchestrationReadScope);
+    expect(yield* reader[method](input).pipe(Effect.flip)).toMatchObject({
+      _tag: "EnvironmentAuthorizationError",
+      requiredPermission: AuthOrchestrationOperateScope,
+    });
+    expect(handled).toEqual([]);
+    const operator = yield* clientWith(AuthOrchestrationOperateScope);
+    expect(yield* operator[method](input)).toEqual(result);
+    expect(handled).toEqual([input.threadId]);
+  }),
+);
+
 it.effect("allows issue reads but requires a source-control grant before commenting", () =>
   Effect.gen(function* () {
     const tested = [WS_METHODS.issuesList, WS_METHODS.issuesComment] as const;

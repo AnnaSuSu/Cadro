@@ -324,9 +324,9 @@ it("app-terminal-updates-in-other-thread", async () => {
       );
     }
   });
-  // Only thread B's sidebar row shows these updates.
+  // The first event shows thread B's running-terminal badge. Later label changes keep that badge.
   expect(counted.components.ChatView).toBeUndefined();
-  expect(counted.components.SidebarThreadRow).toBe(TERMINAL_UPDATES);
+  expect(counted.components.SidebarThreadRow).toBe(1);
   await report("app-terminal-updates-in-other-thread", [counted]);
 });
 

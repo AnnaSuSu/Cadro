@@ -1,40 +1,13 @@
-import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
-import { type EnvironmentId, type ProviderInstanceId } from "@cadro/contracts";
-import {
-  createProviderWorkspaceSnapshotRefreshAtomFamily,
-  isProviderWorkspaceSnapshotScanning,
-  type ProviderWorkspaceSnapshotRefreshState,
-} from "@cadro/client-runtime/providerSkills";
-import { Atom } from "effect/reactivity";
+import type { EnvironmentId, ProviderInstanceId } from "@cadro/contracts";
 
-import { serverEnvironment } from "../../state/server";
+const NOOP = () => {};
+const idle = { refresh: NOOP, scanning: false } as const;
 
-const providerWorkspaceSnapshotRefresh = createProviderWorkspaceSnapshotRefreshAtomFamily({
-  providers: serverEnvironment.providersValueAtom,
-  refreshProviders: serverEnvironment.refreshProviders,
-});
-
-const idleRefreshAtom: Atom.Atom<ProviderWorkspaceSnapshotRefreshState | undefined> = Atom.make<
-  ProviderWorkspaceSnapshotRefreshState | undefined
->(undefined).pipe(Atom.withLabel("provider-workspace-snapshot-refresh:idle"));
-
-/**
- * Keeps a provider's workspace snapshot fresh for the composer's cwd while
- * mounted. Returns a check to run when the user types, and whether the cwd's
- * skills are still being scanned.
- */
-export function useProviderWorkspaceSnapshotRefresh(input: {
+// oxlint-disable-next-line cadro/no-hookless-use-function -- keep the composer and picker hook API without subscribing to the workspace probe atom
+export function useProviderWorkspaceSnapshotRefresh(_input: {
   readonly environmentId: EnvironmentId | null;
   readonly gitCwd: string | null;
   readonly instanceId: ProviderInstanceId | undefined;
 }): { readonly refresh: () => void; readonly scanning: boolean } {
-  const { environmentId, gitCwd, instanceId } = input;
-  const atom =
-    environmentId && gitCwd && instanceId
-      ? providerWorkspaceSnapshotRefresh({ environmentId, instanceId, cwd: gitCwd })
-      : idleRefreshAtom;
-  return {
-    refresh: useAtomRefresh(atom),
-    scanning: isProviderWorkspaceSnapshotScanning(useAtomValue(atom)),
-  };
+  return idle;
 }

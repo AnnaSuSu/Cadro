@@ -19,6 +19,7 @@ import { readThreadShell, waitForThreadShell } from "../../state/entities";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
+import { useWorkspaceTilingStore } from "../../workspaceTilingStore";
 
 export type SideChatMessage = Pick<
   StartThreadTurnInput["message"],
@@ -119,7 +120,9 @@ export function useSideChat(input: {
     } else if (modelSelection !== undefined) {
       useComposerDraftStore.getState().setModelSelection(targetRef, modelSelection);
     }
-    useRightPanelStore.getState().openThread(threadRef, targetThreadId);
+    const tiling = useWorkspaceTilingStore.getState();
+    if (tiling.tiledActive) tiling.openFloatingThread(targetRef, threadRef);
+    else useRightPanelStore.getState().openThread(threadRef, targetThreadId);
     return true;
   };
   const open = async (message?: SideChatMessage) => {

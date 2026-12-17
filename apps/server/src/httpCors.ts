@@ -7,9 +7,11 @@ export const browserApiCorsAllowedHeaders = [
   "traceparent",
   "content-type",
   "dpop",
+  "if-none-match",
+  "if-modified-since",
   ORCHESTRATION_PROTOCOL_HEADER,
 ] as const;
-export const browserApiCorsExposeHeaders = ["www-authenticate", "dpop-nonce"] as const;
+export const browserApiCorsExposeHeaders = ["www-authenticate", "dpop-nonce", "etag"] as const;
 
 export const DESKTOP_RENDERER_ORIGINS = ["cadro://app", "cadro-dev://app"] as const;
 

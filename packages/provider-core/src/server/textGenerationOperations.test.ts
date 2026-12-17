@@ -26,3 +26,22 @@ it.effect("fails a thread title reply that is only the schema key", () =>
     assert.strictEqual(outcome.operation, "generateThreadTitle");
   }),
 );
+
+it.effect("accepts plain text replies for transcription post-processing", () =>
+  Effect.gen(function* () {
+    const textGeneration = fromRunner("Stub", (request) =>
+      decodeJsonReply(request, "Stub", "Cleaned transcript with { a: 1 }."),
+    );
+
+    const outcome = yield* textGeneration.generateTranscriptionPostProcessing({
+      cwd: process.cwd(),
+      prompt: "Return only the cleaned transcript.",
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("openai"),
+        model: "gpt-4.1-mini",
+      },
+    });
+
+    assert.deepStrictEqual(outcome, { transcription: "Cleaned transcript with { a: 1 }." });
+  }),
+);
